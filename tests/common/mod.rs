@@ -7,6 +7,7 @@ use celeste_tas_solver::level::map::{
 };
 use celeste_tas_solver::level::room::{Chapter, Room};
 use celeste_tas_solver::player::{Input, Player};
+use celeste_tas_solver::sim::{Sim, step_chapter};
 use celeste_tas_solver::trace::parse_trace;
 
 // unwraps something loaded from the game's files. without a Celeste install it ends the test
@@ -86,4 +87,48 @@ pub fn input_from_row(row: &str) -> Input {
         }
     }
     input
+}
+
+// the state chapter 1 starts in, and the community TAS's inputs for the whole of it
+pub fn tas_1a(chapter: &Chapter) -> (Sim, Vec<Input>) {
+    let text = include_str!("../traces/community/1A_full.txt");
+    let first_two_lines: String = text
+        .lines()
+        .take(2)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let room = chapter.room_named("lvl_1").expect("no lvl_1");
+    let start = Sim::new(chapter, room, start_state(&first_two_lines));
+
+    // row 0 is the starting state. each row after it is one frame's input
+    let inputs = text.lines().skip(2).map(input_from_row).collect();
+    (start, inputs)
+}
+
+// her state on arriving in a room, free to move, and every input since the chapter began
+#[derive(Clone)]
+pub struct Entry {
+    pub sim: Sim,
+    pub inputs: Vec<Input>,
+}
+
+// plays these inputs from the start of the chapter until she is in this room and free to move.
+// once they run out nothing is pressed, which is how a saved route sits through a transition
+pub fn enter(chapter: &Chapter, start: &Sim, inputs: &[Input], room: usize) -> Entry {
+    let mut sim = start.clone();
+    let mut played = Vec::new();
+
+    while sim.room != room || sim.in_transition() {
+        assert!(!sim.player.dead, "she died on the way to the room");
+        assert!(played.len() < 100_000, "she never got to the room");
+
+        let input = inputs.get(played.len()).copied().unwrap_or(NONE);
+        step_chapter(&mut sim, chapter, input);
+        played.push(input);
+    }
+
+    Entry {
+        sim,
+        inputs: played,
+    }
 }

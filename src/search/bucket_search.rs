@@ -10,7 +10,7 @@ use crate::player::constants::{CLIMB_JUMP_COST, DELTA_TIME};
 use crate::player::{Input, State};
 use crate::search::distance::DistanceMap;
 use crate::search::inputs::InputLists;
-use crate::sim::{Sim, step_chapter};
+use crate::sim::{Sim, step_chapter, step_timer_frame};
 
 // position buckets per pixel. any coarser and a slow climb looks like standing still
 const POSITION_STEPS_PER_PIXEL: f32 = 8.0;
@@ -171,15 +171,29 @@ fn twin(bucket: &Bucket, sim: &Sim) -> u64 {
 struct Link {
     parent: Option<usize>,
     input: Input,
+    // frames of freeze after the input, with nothing pressed
+    frozen_frames: u8,
 }
 
 fn route_to(links: &[Link], last: Link) -> Vec<Input> {
-    let mut inputs = vec![last.input];
-    let mut parent = last.parent;
-    while let Some(index) = parent {
-        inputs.push(links[index].input);
-        parent = links[index].parent;
+    let mut inputs = Vec::new();
+    let mut link = Some(last);
+
+    // built backwards, so each link's freeze goes in before its input
+    while let Some(Link {
+        parent,
+        input,
+        frozen_frames,
+    }) = link
+    {
+        inputs.extend(std::iter::repeat_n(
+            Input::default(),
+            frozen_frames as usize,
+        ));
+        inputs.push(input);
+        link = parent.map(|index| links[index]);
     }
+
     inputs.reverse();
     inputs
 }
@@ -255,7 +269,7 @@ struct Candidate {
     // of its bucket, and of the bucket it shares with its twins
     fingerprint: u64,
     twin: u64,
-    // held in place by the freeze at the start of a dash, which is not the same as being behind
+    // about to dash and not moving yet, which is not the same as being behind
     held_still: bool,
 }
 
@@ -292,10 +306,11 @@ impl Step<'_> {
 
             for &input in inputs {
                 let mut after = sim.clone();
-                step_chapter(&mut after, self.chapter, input);
+                let frozen_frames = step_timer_frame(&mut after, self.chapter, input);
                 let link = Link {
                     parent: *parent,
                     input,
+                    frozen_frames,
                 };
 
                 let reached = if after.player.finished {
@@ -330,8 +345,7 @@ impl Step<'_> {
                     continue;
                 }
 
-                let held_still =
-                    after.player.freeze_timer > 0.0 || after.player.state == State::DashStart;
+                let held_still = after.player.state == State::DashStart;
                 let twin = twin(&bucket, &after);
                 expanded.candidates.push(Candidate {
                     sim: after,
@@ -479,7 +493,8 @@ impl Frontier {
     }
 }
 
-// tries every input one frame at a time. a state is dropped if its bucket was reached before
+// tries every input one frame at a time. a state is dropped if its bucket was reached before.
+// frames are the chapter timer's, so the freeze at the start of a dash costs nothing
 pub fn bucket_search(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits) -> Report {
     let mut frontier = Frontier::new(chapter, start, goal, limits);
     let mut states_per_frame = Vec::new();
@@ -528,10 +543,21 @@ pub fn trace_route(
 ) -> Vec<Fate> {
     let mut frontier = Frontier::new(chapter, start, goal, limits);
     let mut on_route = start.clone();
+    let mut inputs = route.iter().copied();
     let mut fates = Vec::new();
 
-    for (frame, &input) in (1..=limits.max_frames).zip(route) {
+    for frame in 1..=limits.max_frames {
+        let Some(input) = inputs.next() else {
+            break;
+        };
         step_chapter(&mut on_route, chapter, input);
+        // the route presses what it likes during a freeze
+        while on_route.frozen()
+            && let Some(input) = inputs.next()
+        {
+            step_chapter(&mut on_route, chapter, input);
+        }
+
         let over = on_route.player.dead || on_route.player.finished || on_route.in_transition();
         if over {
             break;
@@ -557,6 +583,54 @@ pub fn trace_route(
     fates
 }
 
+// the new states each input leads to, in the order the search would keep them
+fn new_states(chapter: &Chapter, sim: &Sim, inputs: &[Input]) -> Vec<(Bucket, Sim)> {
+    let mut found: Vec<(Bucket, Sim)> = Vec::new();
+    for &input in inputs {
+        let mut after = sim.clone();
+        step_timer_frame(&mut after, chapter, input);
+        let bucket = bucket(chapter, &after);
+        if !found.iter().any(|(seen, _)| *seen == bucket) {
+            found.push((bucket, after));
+        }
+    }
+    found
+}
+
+// runs a search and checks, for every state it carries, that the inputs the rules skip lead
+// nowhere the kept ones don't. gives how many states it checked, or the first one the rules fail
+pub fn check_input_rules(
+    chapter: &Chapter,
+    start: &Sim,
+    goal: Goal,
+    limits: Limits,
+) -> Result<usize, String> {
+    let mut frontier = Frontier::new(chapter, start, goal, limits);
+    let mut lists = InputLists::new();
+    let mut checked = 0;
+
+    for frame in 1..=limits.max_frames {
+        for (sim, _) in &frontier.alive {
+            let every = new_states(chapter, sim, lists.all());
+            let chosen = lists.worth_trying(chapter, sim).to_vec();
+            if new_states(chapter, sim, &chosen) != every {
+                return Err(format!(
+                    "frame {frame}: the rules lose a state from {:?}",
+                    sim.player
+                ));
+            }
+            checked += 1;
+        }
+
+        frontier.advance(chapter, None, frame, None);
+        if !frontier.can_go_on() {
+            break;
+        }
+    }
+
+    Ok(checked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,6 +638,7 @@ mod tests {
     use crate::geom::{IVec2, Rect};
     use crate::level::room::Room;
     use crate::search::{Outcome, play};
+    use crate::sim::timer_frames;
 
     const NONE: Input = Input {
         move_x: 0,
@@ -589,6 +664,12 @@ mod tests {
     fn floor_room_at(x: i32) -> Room {
         let tiles = format!("{}11111111111", "00000000000\n".repeat(22));
         Room::from_tiles(IVec2 { x, y: 0 }, &tiles)
+    }
+
+    // the frame on the chapter timer a search found its route on
+    fn frames_taken(report: &Report) -> usize {
+        assert!(report.inputs.is_some(), "no route found");
+        report.states_per_frame.len()
     }
 
     // three rooms in a row
@@ -821,9 +902,8 @@ mod tests {
         let chapter = row_of_rooms();
         let start = Sim::new(&chapter, 0, at(80, 176));
         let free = bucket_search(&chapter, &start, Goal::Room(1), LIMITS);
-        let frames = free.inputs.as_ref().expect("no route found").len();
 
-        let with_cut = bucket_search(&chapter, &start, Goal::Room(1), cut(frames));
+        let with_cut = bucket_search(&chapter, &start, Goal::Room(1), cut(frames_taken(&free)));
         assert_eq!(with_cut.inputs, free.inputs);
     }
 
@@ -832,12 +912,11 @@ mod tests {
         let chapter = row_of_rooms();
         let start = Sim::new(&chapter, 0, at(80, 176));
         let free = bucket_search(&chapter, &start, Goal::Room(1), LIMITS);
-        let frames = free.inputs.as_ref().expect("no route found").len();
 
         // at 2 px a frame, anything still far from the exit near the end is too late
         let slow = Limits {
             cut: Some(Cut {
-                frames,
+                frames: frames_taken(&free),
                 top_speed: 120.0,
             }),
             ..LIMITS
@@ -853,9 +932,13 @@ mod tests {
         let chapter = row_of_rooms();
         let start = Sim::new(&chapter, 0, at(80, 176));
         let free = bucket_search(&chapter, &start, Goal::Room(1), LIMITS);
-        let frames = free.inputs.expect("no route found").len();
 
-        let report = bucket_search(&chapter, &start, Goal::Room(1), cut(frames - 1));
+        let report = bucket_search(
+            &chapter,
+            &start,
+            Goal::Room(1),
+            cut(frames_taken(&free) - 1),
+        );
         assert!(report.inputs.is_none());
     }
 
@@ -888,7 +971,7 @@ mod tests {
     #[test]
     fn dropping_late_states_still_finds_the_route_with_fewer_states() {
         let chapter = row_of_rooms();
-        let start = Sim::new(&chapter, 0, at(80, 176));
+        let start = Sim::new(&chapter, 0, at(56, 176));
         let free = bucket_search(&chapter, &start, Goal::Room(1), LIMITS);
         let strict = Limits {
             max_late: Some(0),
@@ -896,9 +979,8 @@ mod tests {
         };
         let pruned = bucket_search(&chapter, &start, Goal::Room(1), strict);
 
-        let frames = |report: &Report| report.inputs.as_ref().map(Vec::len);
         let total = |report: &Report| report.states_per_frame.iter().sum::<usize>();
-        assert_eq!(frames(&pruned), frames(&free));
+        assert_eq!(frames_taken(&pruned), frames_taken(&free));
         assert!(total(&pruned) < total(&free));
     }
 
@@ -909,6 +991,7 @@ mod tests {
         let link = Link {
             parent: None,
             input: NONE,
+            frozen_frames: 0,
         };
         let mut states: Vec<(Sim, Link)> = [20, 70, 40, 60]
             .into_iter()
@@ -939,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dash_is_not_dropped_as_late_while_its_freeze_holds_her_still() {
+    fn a_dash_is_not_dropped_as_late_before_it_starts_moving() {
         let chapter = row_of_rooms();
         let start = Sim::new(&chapter, 0, at(20, 176));
         let dash = Input {
@@ -947,13 +1030,55 @@ mod tests {
             ..RIGHT
         };
         let strict = Limits {
-            max_frames: 7,
             max_late: Some(0),
             ..LIMITS
         };
 
-        let fates = trace_route(&chapter, &start, &[dash; 7], Goal::Room(1), strict);
-        assert_eq!(fates, vec![Fate::Kept; 7]);
+        // the press, 3 frames of freeze the timer skips, and 4 more
+        let fates = trace_route(&chapter, &start, &[dash; 8], Goal::Room(1), strict);
+        assert_eq!(fates, vec![Fate::Kept; 5]);
+
+        // after standing a frame, the press finds her where she already was
+        let stood_first = [vec![NONE], vec![dash; 4]].concat();
+        let fates = trace_route(&chapter, &start, &stood_first, Goal::Room(1), strict);
+        assert_eq!(fates[1], Fate::Kept);
+    }
+
+    #[test]
+    fn a_route_with_a_dash_takes_the_frames_the_chapter_timer_counts() {
+        let chapter = row_of_rooms();
+        let start = Sim::new(&chapter, 0, at(56, 176));
+        let report = bucket_search(&chapter, &start, Goal::Room(1), LIMITS);
+        let frames = frames_taken(&report);
+        let inputs = report.inputs.expect("no route found");
+
+        // from here dashing is fastest, and its freeze is in the route but not in the count
+        assert!(inputs.iter().any(|input| input.dash || input.demodash));
+        assert_eq!(timer_frames(&chapter, &start, &inputs), frames);
+        assert!(inputs.len() > frames);
+        assert_eq!(
+            play(&chapter, &start, &inputs),
+            Outcome::LeftRoom {
+                frames: inputs.len(),
+                to: 1
+            }
+        );
+    }
+
+    #[test]
+    fn the_search_takes_a_dash_that_saves_timer_frames_but_not_inputs() {
+        let chapter = row_of_rooms();
+        let start = Sim::new(&chapter, 0, at(56, 176));
+        let report = bucket_search(&chapter, &start, Goal::Room(1), LIMITS);
+        let found = report.inputs.expect("no route found");
+
+        // running takes fewer inputs than the dash and its freeze, and more of the timer
+        let running = [RIGHT; 60];
+        let Outcome::LeftRoom { frames: run, .. } = play(&chapter, &start, &running) else {
+            panic!("running should get her out");
+        };
+        let run_timer = timer_frames(&chapter, &start, &running[..run]);
+        assert!(timer_frames(&chapter, &start, &found) < run_timer);
     }
 
     #[test]
@@ -965,53 +1090,6 @@ mod tests {
         let print = |sim: &Sim| fingerprint(&bucket(&chapter, sim));
         assert_eq!(print(&here), print(&here.clone()));
         assert_ne!(print(&here), print(&there));
-    }
-
-    // the new states each input leads to, in the order the search would keep them
-    fn new_states(chapter: &Chapter, sim: &Sim, inputs: &[Input]) -> Vec<(Bucket, Sim)> {
-        let mut found: Vec<(Bucket, Sim)> = Vec::new();
-        for &input in inputs {
-            let mut after = sim.clone();
-            step_chapter(&mut after, chapter, input);
-            let bucket = bucket(chapter, &after);
-            if !found.iter().any(|(seen, _)| *seen == bucket) {
-                found.push((bucket, after));
-            }
-        }
-        found
-    }
-
-    // runs a search and checks, for every state it carries, that the inputs the rules
-    // skip never lead anywhere the kept ones don't
-    pub(crate) fn assert_skipped_inputs_lead_nowhere_new(
-        chapter: &Chapter,
-        start: &Sim,
-        goal: Goal,
-        limits: Limits,
-    ) -> usize {
-        let mut frontier = Frontier::new(chapter, start, goal, limits);
-        let mut lists = InputLists::new();
-        let mut checked = 0;
-
-        for frame in 1..=limits.max_frames {
-            for (sim, _) in &frontier.alive {
-                let every = new_states(chapter, sim, lists.all());
-                let chosen = lists.worth_trying(chapter, sim).to_vec();
-                assert_eq!(
-                    new_states(chapter, sim, &chosen),
-                    every,
-                    "frame {frame}: the rules lose a state from {:?}",
-                    sim.player
-                );
-                checked += 1;
-            }
-
-            frontier.advance(chapter, None, frame, None);
-            if !frontier.can_go_on() {
-                break;
-            }
-        }
-        checked
     }
 
     // a floor with a pit in it, a wall to climb on the right and a low ceiling on the left
@@ -1045,9 +1123,11 @@ mod tests {
         };
 
         // the goal can't be reached, so the search just spreads out
-        let checked =
-            assert_skipped_inputs_lead_nowhere_new(&chapter, &start, Goal::Finish, limits);
-        assert!(checked > 2_000, "only {checked} states checked");
+        let checked = check_input_rules(&chapter, &start, Goal::Finish, limits);
+        assert!(
+            checked.as_ref().is_ok_and(|&states| states > 2_000),
+            "{checked:?}"
+        );
     }
 
     #[test]
@@ -1205,43 +1285,5 @@ mod tests {
 
         let fates = trace_route(&chapter, &start, &dawdling, Goal::Room(1), limits);
         assert!(fates.contains(&Fate::Late), "{fates:?}");
-    }
-
-    // needs the game, and is slow without --release:
-    // cargo test --release --lib the_input_rules_hold_on_room_1 -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn the_input_rules_hold_on_room_1() {
-        use crate::level::map::{find_celeste_dir, load_chapter, load_map};
-
-        let Some(folder) = find_celeste_dir() else {
-            eprintln!("skipped. Celeste install could not be found, try setting CELESTE_DIR");
-            return;
-        };
-        let map = load_map(&folder.join("Content/Maps/1-ForsakenCity.bin")).expect("no 1A map");
-        let chapter = load_chapter(&map).expect("1A did not load");
-        let room = chapter.room_named("lvl_1").expect("no lvl_1");
-        let goal = Goal::Room(chapter.room_named("lvl_2").expect("no lvl_2"));
-        // where chapter 1 starts
-        let start = Sim::new(&chapter, room, at(19, 144));
-        let limits = Limits {
-            max_frames: 200,
-            max_late: Some(4),
-            nearest: Some(20_000),
-            drop_twins: true,
-            ..LIMITS
-        };
-        let every_input = Limits {
-            all_inputs: true,
-            ..limits
-        };
-
-        let skipping = bucket_search(&chapter, &start, goal, limits);
-        let trying_all = bucket_search(&chapter, &start, goal, every_input);
-        assert_eq!(skipping.inputs, trying_all.inputs);
-        assert_eq!(skipping.states_per_frame, trying_all.states_per_frame);
-
-        let checked = assert_skipped_inputs_lead_nowhere_new(&chapter, &start, goal, limits);
-        eprintln!("{checked} states checked, none lost by the rules");
     }
 }

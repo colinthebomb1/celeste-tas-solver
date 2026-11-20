@@ -57,6 +57,12 @@ impl Sim {
     pub fn entering(&self) -> Option<usize> {
         self.transition.map(|(transition, _)| transition.to)
     }
+
+    // the game is frozen this frame, which stops the chapter timer
+    pub fn frozen(&self) -> bool {
+        let playing = !self.player.dead && !self.player.finished && !self.in_transition();
+        playing && self.player.freeze_timer > 0.0
+    }
 }
 
 // one frame of the chapter, which may start or continue a room transition
@@ -95,6 +101,34 @@ pub fn step_chapter(sim: &mut Sim, chapter: &Chapter, input: Input) {
     }
 }
 
+// one frame on the chapter timer: this input, then nothing pressed through any freeze it starts.
+// returns how many frames were frozen
+pub fn step_timer_frame(sim: &mut Sim, chapter: &Chapter, input: Input) -> u8 {
+    step_chapter(sim, chapter, input);
+
+    let mut frozen_frames = 0;
+    while sim.frozen() {
+        step_chapter(sim, chapter, Input::default());
+        frozen_frames += 1;
+    }
+    frozen_frames
+}
+
+// frames the chapter timer counts while these inputs play
+pub fn timer_frames(chapter: &Chapter, start: &Sim, inputs: &[Input]) -> usize {
+    let mut sim = start.clone();
+    let mut frames = 0;
+
+    for &input in inputs {
+        if !sim.frozen() {
+            frames += 1;
+        }
+        step_chapter(&mut sim, chapter, input);
+    }
+
+    frames
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +153,89 @@ mod tests {
         Chapter {
             rooms: vec![room(0), room(88)],
         }
+    }
+
+    const DASH: Input = Input {
+        dash: true,
+        ..RIGHT
+    };
+    const DASH_FREEZE_FRAMES: usize = 3;
+
+    #[test]
+    fn the_timer_counts_every_frame_of_running() {
+        let chapter = two_rooms();
+        let start = Sim::new(&chapter, 0, at(20, 176));
+        assert_eq!(timer_frames(&chapter, &start, &[RIGHT; 10]), 10);
+    }
+
+    #[test]
+    fn the_timer_stops_for_the_freeze_at_the_start_of_a_dash() {
+        let chapter = two_rooms();
+        let start = Sim::new(&chapter, 0, at(20, 176));
+
+        // the press counts, the freeze after it doesn't
+        assert_eq!(timer_frames(&chapter, &start, &[DASH]), 1);
+        assert_eq!(
+            timer_frames(&chapter, &start, &[DASH; 1 + DASH_FREEZE_FRAMES]),
+            1
+        );
+        assert_eq!(
+            timer_frames(&chapter, &start, &[DASH; 2 + DASH_FREEZE_FRAMES]),
+            2
+        );
+    }
+
+    #[test]
+    fn the_timer_runs_through_a_transition() {
+        let chapter = two_rooms();
+        let sim = at_the_start_of_a_transition(&chapter);
+        assert_eq!(
+            timer_frames(&chapter, &sim, &[RIGHT; TRANSITION_FRAMES]),
+            TRANSITION_FRAMES
+        );
+    }
+
+    #[test]
+    fn a_timer_frame_of_running_is_one_frame() {
+        let chapter = two_rooms();
+        let mut sim = Sim::new(&chapter, 0, at(20, 176));
+        let mut one_step = sim.clone();
+
+        assert_eq!(step_timer_frame(&mut sim, &chapter, RIGHT), 0);
+        step_chapter(&mut one_step, &chapter, RIGHT);
+        assert_eq!(sim, one_step);
+    }
+
+    #[test]
+    fn a_timer_frame_of_dashing_plays_out_the_freeze() {
+        let chapter = two_rooms();
+        let mut sim = Sim::new(&chapter, 0, at(20, 176));
+
+        let frozen_frames = step_timer_frame(&mut sim, &chapter, DASH);
+        assert_eq!(frozen_frames as usize, DASH_FREEZE_FRAMES);
+        assert!(!sim.frozen());
+
+        // the same as pressing dash and then nothing until the freeze is over
+        let mut by_hand = Sim::new(&chapter, 0, at(20, 176));
+        step_chapter(&mut by_hand, &chapter, DASH);
+        for _ in 0..DASH_FREEZE_FRAMES {
+            assert!(by_hand.frozen());
+            step_chapter(&mut by_hand, &chapter, Input::default());
+        }
+        assert_eq!(sim, by_hand);
+    }
+
+    #[test]
+    fn nothing_is_frozen_once_she_is_dead() {
+        let chapter = two_rooms();
+        let mut sim = Sim::new(&chapter, 0, at(20, 176));
+        sim.player.freeze_timer = 0.05;
+        assert!(sim.frozen());
+
+        // a dead player's freeze never counts down, so it must not hold a timer frame open
+        sim.player.dead = true;
+        assert!(!sim.frozen());
+        assert_eq!(step_timer_frame(&mut sim, &chapter, RIGHT), 0);
     }
 
     // she runs right from near the first room's edge until a transition starts

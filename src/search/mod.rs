@@ -4,7 +4,7 @@ mod inputs;
 
 use crate::level::room::Chapter;
 use crate::player::Input;
-use crate::sim::{Sim, step_chapter};
+use crate::sim::{Sim, step_chapter, timer_frames};
 
 // how a run of inputs ended, frames counts the inputs used, so the first frame is 1
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,7 @@ fn frames_to_reach(
     }
 }
 
-// the first small change to one frame that reaches the goal sooner
+// the first small change to one frame that reaches the goal sooner on the chapter timer:
 // dropping the frame or pressing something else on it
 fn faster_tweak(
     chapter: &Chapter,
@@ -101,11 +101,13 @@ fn faster_tweak(
     inputs: &[Input],
     index: usize,
     goal: Outcome,
-    frames_to_beat: usize,
+    timer_to_beat: usize,
 ) -> Option<(Vec<Input>, usize)> {
-    let faster = |tweaked: Vec<Input>| {
-        let frames = frames_to_reach(chapter, start, &tweaked, goal)?;
-        (frames < frames_to_beat).then_some((tweaked, frames))
+    let faster = |mut tweaked: Vec<Input>| {
+        // inputs after the frame she gets out on are never played
+        tweaked.truncate(frames_to_reach(chapter, start, &tweaked, goal)?);
+        let timer = timer_frames(chapter, start, &tweaked);
+        (timer < timer_to_beat).then_some((tweaked, timer))
     };
 
     let mut dropped = inputs.to_vec();
@@ -129,34 +131,34 @@ fn faster_tweak(
     None
 }
 
-// tries small changes to these inputs and keeps each one that gets her out sooner, until no
-// change to any single frame helps. Wthe inputs given must already get her out
+// tries small changes to these inputs and keeps each one that gets her out sooner on the chapter
+// timer, until no change to any single frame helps. the inputs given must already get her out
 pub fn improve(chapter: &Chapter, start: &Sim, inputs: &[Input]) -> Vec<Input> {
     let goal = play(chapter, start, inputs);
-    let mut best_frames = frames_to_reach(chapter, start, inputs, goal)
+    let used = frames_to_reach(chapter, start, inputs, goal)
         .expect("improve needs inputs that leave the room or finish the chapter");
 
     // inputs after the frame she gets out on are never played
-    let mut best = inputs[..best_frames].to_vec();
+    let mut best = inputs[..used].to_vec();
+    let mut best_timer = timer_frames(chapter, start, &best);
 
     loop {
-        let frames_before = best_frames;
+        let timer_before = best_timer;
 
         let mut index = 0;
         while index < best.len() {
-            match faster_tweak(chapter, start, &best, index, goal, best_frames) {
+            match faster_tweak(chapter, start, &best, index, goal, best_timer) {
                 // look at this frame again, what is there now may improve too
-                Some((tweaked, frames)) => {
+                Some((tweaked, timer)) => {
                     best = tweaked;
-                    best.truncate(frames);
-                    best_frames = frames;
+                    best_timer = timer;
                 }
                 None => index += 1,
             }
         }
 
         // a whole pass with nothing faster
-        if best_frames == frames_before {
+        if best_timer == timer_before {
             return best;
         }
     }

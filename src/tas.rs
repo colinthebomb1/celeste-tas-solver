@@ -35,6 +35,38 @@ pub fn tas_lines(inputs: &[Input]) -> String {
     lines
 }
 
+// the inputs in a TAS file from the line after this label on, one for each frame.
+// labels, commands and blank lines are skipped
+pub fn inputs_from_tas(text: &str, label: &str) -> Vec<Input> {
+    let mut inputs = Vec::new();
+
+    for line in text.lines().skip_while(|line| line.trim() != label).skip(1) {
+        let mut parts = line.trim().split(',');
+        let Some(Ok(frames)) = parts.next().map(|count| count.trim().parse::<usize>()) else {
+            continue;
+        };
+
+        let mut input = Input::default();
+        for key in parts {
+            match key.trim() {
+                "L" => input.move_x = -1,
+                "R" => input.move_x = 1,
+                "U" => input.move_y = -1,
+                "D" => input.move_y = 1,
+                "J" => input.jump = true,
+                "K" => input.jump2 = true,
+                "X" | "C" => input.dash = true,
+                "Z" | "V" => input.demodash = true,
+                "G" => input.grab = true,
+                _ => {}
+            }
+        }
+        inputs.extend(std::iter::repeat_n(input, frames));
+    }
+
+    inputs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +126,53 @@ mod tests {
 
         assert_eq!(tas_lines(&[left_up]), "   1,L,U,K,Z\n");
         assert_eq!(tas_lines(&[right_down]), "   1,R,D,J,X,G\n");
+    }
+
+    #[test]
+    fn a_file_reads_back_as_the_inputs_it_was_written_from() {
+        let dash = Input {
+            move_y: -1,
+            dash: true,
+            ..RIGHT
+        };
+        let hop = Input {
+            move_x: -1,
+            jump2: true,
+            grab: true,
+            ..NONE
+        };
+        let inputs = [vec![dash; 5], vec![NONE; 3], vec![hop; 1], vec![RIGHT; 7]].concat();
+
+        let file = format!("#room\n{}", tas_lines(&inputs));
+        assert_eq!(inputs_from_tas(&file, "#room"), inputs);
+    }
+
+    #[test]
+    fn reading_skips_everything_that_is_not_a_line_of_frames() {
+        let file = "console load 1\n   1\n\n#Start\n  88\n\n#lvl_1\n   2,R\n\n#lvl_2\nSet, Player.X, 5\n   1\n";
+
+        // the lines before the label are left out, and the label after it is passed over
+        assert_eq!(inputs_from_tas(file, "#lvl_1"), vec![RIGHT, RIGHT, NONE]);
+    }
+
+    #[test]
+    fn reading_knows_both_dash_buttons_and_both_demodash_buttons() {
+        let dash = Input { dash: true, ..NONE };
+        let demodash = Input {
+            demodash: true,
+            ..NONE
+        };
+
+        let file = "#room\n   1,X\n   1,C\n   1,Z\n   1,V\n";
+        assert_eq!(
+            inputs_from_tas(file, "#room"),
+            vec![dash, dash, demodash, demodash]
+        );
+    }
+
+    #[test]
+    fn a_label_that_is_not_there_gives_no_inputs() {
+        assert_eq!(inputs_from_tas("#lvl_1\n   5,R\n", "#lvl_9"), vec![]);
     }
 
     #[test]

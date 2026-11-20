@@ -1,31 +1,26 @@
-use celeste_tas_solver::player::Input;
+use celeste_tas_solver::level::room::Chapter;
+use celeste_tas_solver::player::{Input, Player};
+use celeste_tas_solver::search::bucket_search::{
+    Fate, Goal, Limits, bucket_search, check_input_rules, trace_route,
+};
 use celeste_tas_solver::search::{Outcome, improve, play};
-use celeste_tas_solver::sim::Sim;
+use celeste_tas_solver::sim::{Sim, step_chapter, timer_frames};
+use celeste_tas_solver::tas::{inputs_from_tas, tas_lines};
 
 mod common;
-use common::{input_from_row, or_skip, start_state};
+use common::{Entry, enter, or_skip, tas_1a};
 
-// frames the community TAS takes to leave the first room. the number to match, then beat
+// inputs the community TAS uses to leave the first room
 const TAS_FRAMES_IN_ROOM_1: usize = 92;
+// what the chapter timer reads when the community TAS finishes, as Studio shows it
+const TAS_CHAPTER_TIMER: usize = 2887;
 // frames of the TAS the search may drop before the room 1 trace fails. it drops 18 at the usual width
 const MOST_TAS_FRAMES_DROPPED: usize = 20;
 
 // the first room as the chapter starts, and the community TAS's inputs for the whole chapter
-fn room_1() -> Option<(celeste_tas_solver::level::room::Chapter, Sim, Vec<Input>)> {
+fn room_1() -> Option<(Chapter, Sim, Vec<Input>)> {
     let chapter = common::chapter_1a()?;
-    let text = include_str!("traces/community/1A_full.txt");
-
-    let room = chapter.room_named("lvl_1").expect("no lvl_1");
-    let first_two_lines: String = text
-        .lines()
-        .take(2)
-        .map(|line| format!("{line}\n"))
-        .collect();
-    let start = Sim::new(&chapter, room, start_state(&first_two_lines));
-
-    // row 0 is the starting state. each row after it is one frame's input
-    let inputs = text.lines().skip(2).map(input_from_row).collect();
-
+    let (start, inputs) = tas_1a(&chapter);
     Some((chapter, start, inputs))
 }
 
@@ -40,6 +35,41 @@ fn the_tas_leaves_room_1_on_its_frame() {
             to: chapter.room_named("lvl_2").expect("no lvl_2"),
         }
     );
+}
+
+// the frame count in a trace row's Time column, which is the one Studio shows
+fn timer_in_row(row: &str) -> usize {
+    let (_, frames) = common::column(row, 3)
+        .split_once('(')
+        .expect("no timer in the row");
+    frames
+        .trim_end_matches(')')
+        .parse()
+        .expect("bad timer in the row")
+}
+
+#[test]
+fn the_chapter_timer_matches_the_game_on_every_frame() {
+    let (chapter, start, inputs) = or_skip!(room_1());
+    let text = include_str!("traces/community/1A_full.txt");
+    // the first row after the header is the starting state
+    let rows = text.lines().skip(2);
+
+    let mut sim = start.clone();
+    let mut timer = 0;
+    for (&input, row) in inputs.iter().zip(rows) {
+        timer += timer_frames(&chapter, &sim, &[input]);
+        step_chapter(&mut sim, &chapter, input);
+        assert_eq!(timer, timer_in_row(row), "after {row}");
+
+        if sim.player.finished {
+            break;
+        }
+    }
+
+    assert!(sim.player.finished);
+    assert_eq!(timer, TAS_CHAPTER_TIMER);
+    assert_eq!(timer_frames(&chapter, &start, &inputs[..3106]), timer);
 }
 
 #[test]
@@ -63,24 +93,23 @@ fn doing_nothing_in_room_1_gets_nowhere() {
 fn improving_the_tas_in_room_1_never_makes_it_slower() {
     let (chapter, start, inputs) = or_skip!(room_1());
 
-    let improved = improve(&chapter, &start, &inputs[..TAS_FRAMES_IN_ROOM_1]);
+    let tas = &inputs[..TAS_FRAMES_IN_ROOM_1];
+    let improved = improve(&chapter, &start, tas);
 
     let room_2 = chapter.room_named("lvl_2").expect("no lvl_2");
     match play(&chapter, &start, &improved) {
-        Outcome::LeftRoom { frames, to } if to == room_2 => {
-            eprintln!("room 1: the TAS takes {TAS_FRAMES_IN_ROOM_1} frames, improve got {frames}");
-            assert!(frames <= TAS_FRAMES_IN_ROOM_1);
+        Outcome::LeftRoom { to, .. } if to == room_2 => {
+            let before = timer_frames(&chapter, &start, tas);
+            let after = timer_frames(&chapter, &start, &improved);
+            eprintln!("room 1: the TAS takes {before} frames on the timer, improve got {after}");
+            assert!(after <= before);
         }
         other => panic!("she did not go into room 2: {other:?}"),
     }
 }
 
 // frames these inputs take to get from the start of room 1 into room 2
-fn frames_into_room_2(
-    chapter: &celeste_tas_solver::level::room::Chapter,
-    start: &Sim,
-    inputs: &[Input],
-) -> usize {
+fn frames_into_room_2(chapter: &Chapter, start: &Sim, inputs: &[Input]) -> usize {
     let room_2 = chapter.room_named("lvl_2").expect("no lvl_2");
     match play(chapter, start, inputs) {
         Outcome::LeftRoom { frames, to } if to == room_2 => frames,
@@ -129,49 +158,14 @@ fn improve_repairs_the_tas_after_one_of_its_frames_is_blanked() {
     );
 }
 
-// prints how many states each frame keeps. slow without --release:
-// cargo test --release --test search bucket_search_on_room_1 -- --ignored --nocapture
-#[test]
-#[ignore]
-fn bucket_search_on_room_1() {
-    use celeste_tas_solver::search::bucket_search::{Goal, Limits, bucket_search};
-
-    let (chapter, start, _) = or_skip!(room_1());
-    let room_2 = chapter.room_named("lvl_2").expect("no lvl_2");
-    let limits = Limits {
-        max_frames: 120,
-        max_states: 300_000,
-        cut: None,
-        max_late: None,
-        nearest: None,
-        all_inputs: false,
-        drop_twins: false,
-    };
-
-    let began = std::time::Instant::now();
-    let report = bucket_search(&chapter, &start, Goal::Room(room_2), limits);
-    let seconds = began.elapsed().as_secs_f64();
-
-    for (frame, states) in report.states_per_frame.iter().enumerate() {
-        eprintln!("frame {:3}: {states} states", frame + 1);
-    }
-    match &report.inputs {
-        Some(inputs) => eprintln!(
-            "room 1: the TAS takes {TAS_FRAMES_IN_ROOM_1} frames, the search got {} in {seconds:.1} s",
-            inputs.len()
-        ),
-        None => eprintln!("room 1: no route found in {seconds:.1} s"),
-    }
-}
-
-// the limits the room 1 tests search with. each can be set from the environment to try others:
-// NEAREST=20000 MAX_LATE=4 TWINS=off ALL_INPUTS=1
-fn room_1_limits() -> celeste_tas_solver::search::bucket_search::Limits {
+// the limits the searches below use. each can be set from the environment to try others:
+// NEAREST=200000 MAX_LATE=4 TWINS=off ALL_INPUTS=1
+fn search_limits() -> Limits {
     let setting = |name: &str| std::env::var(name).ok();
     let number = |name: &str| setting(name).and_then(|value| value.parse().ok());
 
-    celeste_tas_solver::search::bucket_search::Limits {
-        max_frames: 200,
+    Limits {
+        max_frames: 400,
         max_states: usize::MAX,
         cut: None,
         max_late: number("MAX_LATE"),
@@ -182,9 +176,7 @@ fn room_1_limits() -> celeste_tas_solver::search::bucket_search::Limits {
 }
 
 // one letter for each frame of a route: what the search did with her
-fn fate_letters(fates: &[celeste_tas_solver::search::bucket_search::Fate]) -> String {
-    use celeste_tas_solver::search::bucket_search::Fate;
-
+fn fate_letters(fates: &[Fate]) -> String {
     fates
         .iter()
         .map(|fate| match fate {
@@ -202,14 +194,11 @@ fn fate_letters(fates: &[celeste_tas_solver::search::bucket_search::Fate]) -> St
 #[test]
 #[ignore]
 fn the_search_keeps_the_tas_through_room_1() {
-    use celeste_tas_solver::search::bucket_search::{Fate, Goal, trace_route};
-
     let (chapter, start, inputs) = or_skip!(room_1());
     let tas = &inputs[..TAS_FRAMES_IN_ROOM_1];
     let goal = Goal::Room(chapter.room_named("lvl_2").expect("no lvl_2"));
-    let limits = room_1_limits();
 
-    let fates = trace_route(&chapter, &start, tas, goal, limits);
+    let fates = trace_route(&chapter, &start, tas, goal, search_limits());
     let count = |fate: Fate| fates.iter().filter(|&&f| f == fate).count();
     // = kept, + the search was there sooner, L late, F too far, X not reached
     eprintln!("the TAS: {}", fate_letters(&fates));
@@ -229,194 +218,161 @@ fn the_search_keeps_the_tas_through_room_1() {
     );
 }
 
-// how fast the TAS would have to be allowed to go for the cut to keep it:
-// cargo test --release --test search the_cut_on_room_1 -- --ignored --nocapture
-#[test]
-#[ignore]
-fn the_cut_on_room_1() {
-    use celeste_tas_solver::search::bucket_search::{Cut, Goal, Limits, bucket_search};
-    use celeste_tas_solver::search::distance::DistanceMap;
-    use celeste_tas_solver::sim::step_chapter;
+// where routes saved by these tests begin: the first frame she can move in chapter 1
+const ROUTE_LABEL: &str = "#lvl_1";
 
-    let (chapter, start, inputs) = or_skip!(room_1());
-    let room_2 = chapter.room_named("lvl_2").expect("no lvl_2");
-    let goal = Goal::Room(room_2);
-    let map = DistanceMap::new(&chapter, start.room, goal);
+// the room named by ROOM, lvl_1 if it isn't set, as the TAS plays it: how the TAS arrives,
+// its inputs while there, and where it goes next
+fn room_as_the_tas_plays_it(chapter: &Chapter) -> (String, Entry, Vec<Input>, Goal) {
+    let name = std::env::var("ROOM").unwrap_or("lvl_1".to_string());
+    let room = chapter.room_named(&name).expect("no room of that name");
+    let (chapter_start, tas) = tas_1a(chapter);
 
-    // the pace she must keep from each frame of the TAS to be out by frame 92
+    let entry = enter(chapter, &chapter_start, &tas, room);
+    let rest = &tas[entry.inputs.len()..];
+    let (frames, goal) = match play(chapter, &entry.sim, rest) {
+        Outcome::LeftRoom { frames, to } => (frames, Goal::Room(to)),
+        Outcome::Finished { frames } => (frames, Goal::Finish),
+        other => panic!("the TAS does not get out of {name}: {other:?}"),
+    };
+
+    (name, entry, rest[..frames].to_vec(), goal)
+}
+
+// frames these inputs take to reach the goal, if they do
+fn frames_to(chapter: &Chapter, start: &Sim, inputs: &[Input], goal: Goal) -> Option<usize> {
+    match (play(chapter, start, inputs), goal) {
+        (Outcome::LeftRoom { frames, to }, Goal::Room(room)) if to == room => Some(frames),
+        (Outcome::Finished { frames }, Goal::Finish) => Some(frames),
+        _ => None,
+    }
+}
+
+// what Studio's timer reads when these inputs, played from the start of the chapter, get her out.
+// it shows the next room a frame after she leaves this one
+fn timer_shown(chapter: &Chapter, chapter_start: &Sim, inputs: &[Input], goal: Goal) -> usize {
+    let timer = timer_frames(chapter, chapter_start, inputs);
+    match goal {
+        Goal::Room(_) => timer + 1,
+        Goal::Finish => timer,
+    }
+}
+
+// her state after the last of these inputs
+fn after(chapter: &Chapter, start: &Sim, inputs: &[Input]) -> Player {
     let mut sim = start.clone();
-    let mut needed: f64 = 0.0;
-    eprintln!(
-        "start: {:?} px from the exit",
-        map.to_goal(sim.player.position)
-    );
-    for (frame, &input) in (1..TAS_FRAMES_IN_ROOM_1).zip(&inputs) {
-        step_chapter(&mut sim, &chapter, input);
-        let pixels = map
-            .to_goal(sim.player.position)
-            .expect("the TAS is on the map");
-        let pace = pixels as f64 * 60.0 / (TAS_FRAMES_IN_ROOM_1 - frame) as f64;
-        if frame % 10 == 0 {
-            eprintln!("frame {frame:2}: {pixels:3} px to go, needs {pace:.0} px/s from here");
+    for &input in inputs {
+        step_chapter(&mut sim, chapter, input);
+    }
+    sim.player
+}
+
+fn describe(player: &Player) -> String {
+    format!(
+        "at ({}, {}) going ({:.0}, {:.0}) with {} dashes and {:.0} stamina",
+        player.position.x,
+        player.position.y,
+        player.speed.x,
+        player.speed.y,
+        player.dashes,
+        player.stamina
+    )
+}
+
+// searches one room for the fastest way to where the TAS goes next. slow without --release:
+// cargo test --release --test search search_a_room -- --ignored --nocapture
+// ROOM=lvl_2 picks the room. AFTER=target/routes/1A_lvl_1.tas arrives by that route, not the TAS's
+#[test]
+#[ignore]
+fn search_a_room() {
+    let chapter = or_skip!(common::chapter_1a());
+    let (name, tas_entry, tas_here, goal) = room_as_the_tas_plays_it(&chapter);
+    let (chapter_start, _) = tas_1a(&chapter);
+
+    let after_route = std::env::var("AFTER").ok();
+    let entry = match &after_route {
+        Some(file) => {
+            let text = std::fs::read_to_string(file).expect("could not read the route");
+            let room = chapter.room_named(&name).expect("no room of that name");
+            enter(
+                &chapter,
+                &chapter_start,
+                &inputs_from_tas(&text, ROUTE_LABEL),
+                room,
+            )
         }
-        needed = needed.max(pace);
-    }
-    eprintln!("the TAS needs a top speed of at least {needed:.0} px/s to survive the cut");
-
-    for top_speed in [480.0, 360.0] {
-        let limits = Limits {
-            max_frames: 120,
-            max_states: 400_000,
-            cut: Some(Cut {
-                frames: TAS_FRAMES_IN_ROOM_1,
-                top_speed,
-            }),
-            max_late: None,
-            nearest: None,
-            all_inputs: false,
-            drop_twins: false,
-        };
-        let began = std::time::Instant::now();
-        let report = bucket_search(&chapter, &start, goal, limits);
-        let last = report.states_per_frame.len();
-        eprintln!(
-            "top speed {top_speed}: {} after {last} frames ({} states on the last), {:.0} s",
-            match &report.inputs {
-                Some(inputs) => format!("a route of {} frames", inputs.len()),
-                None => "no route".to_string(),
-            },
-            report.states_per_frame[last - 1],
-            began.elapsed().as_secs_f64()
-        );
-    }
-}
-
-// the whole of room 1, dropping states that arrive late:
-// cargo test --release --test search late_arrivals_on_room_1 -- --ignored --nocapture
-#[test]
-#[ignore]
-fn late_arrivals_on_room_1() {
-    use celeste_tas_solver::search::bucket_search::{Goal, Limits, bucket_search};
-
-    let (chapter, start, _) = or_skip!(room_1());
-    let room_2 = chapter.room_named("lvl_2").expect("no lvl_2");
-
-    for max_late in [0, 1, 2, 4] {
-        let limits = Limits {
-            max_frames: 130,
-            max_states: 150_000,
-            cut: None,
-            max_late: Some(max_late),
-            nearest: None,
-            all_inputs: false,
-            drop_twins: false,
-        };
-        let began = std::time::Instant::now();
-        let report = bucket_search(&chapter, &start, Goal::Room(room_2), limits);
-
-        let result = match &report.inputs {
-            Some(inputs) => format!("a route of {} frames", inputs.len()),
-            None => format!("no route after {} frames", report.states_per_frame.len()),
-        };
-        let every_tenth: Vec<usize> = report
-            .states_per_frame
-            .iter()
-            .copied()
-            .step_by(10)
-            .collect();
-        eprintln!(
-            "at most {max_late} late: {result}, {:.0} s. states every 10 frames: {every_tenth:?}",
-            began.elapsed().as_secs_f64()
-        );
-    }
-}
-
-// the whole of room 1, keeping only the states nearest the exit:
-// cargo test --release --test search the_capped_search_on_room_1 -- --ignored --nocapture
-#[test]
-#[ignore]
-fn the_capped_search_on_room_1() {
-    use celeste_tas_solver::search::bucket_search::{Goal, bucket_search, trace_route};
-
-    let (chapter, start, inputs) = or_skip!(room_1());
-    let tas = &inputs[..TAS_FRAMES_IN_ROOM_1];
-    let goal = Goal::Room(chapter.room_named("lvl_2").expect("no lvl_2"));
-
-    let limits = room_1_limits();
+        None => tas_entry.clone(),
+    };
+    eprintln!("{name}: she arrives {}", describe(&entry.sim.player));
+    eprintln!(
+        "{name}: the TAS arrives {}",
+        describe(&tas_entry.sim.player)
+    );
 
     let began = std::time::Instant::now();
-    let report = bucket_search(&chapter, &start, goal, limits);
-    let result = match &report.inputs {
-        Some(inputs) => format!("a route of {} frames", inputs.len()),
-        None => format!("no route after {} frames", report.states_per_frame.len()),
+    let report = bucket_search(&chapter, &entry.sim, goal, search_limits());
+    let seconds = began.elapsed().as_secs_f64();
+    let Some(found) = report.inputs else {
+        let frames = report.states_per_frame.len();
+        eprintln!("{name}: no route after {frames} frames, {seconds:.1} s");
+        return;
     };
-    eprintln!(
-        "keeping {:?}, twins {}, {:?} late: {result}, {:.1} s",
-        limits.nearest,
-        if limits.drop_twins { "dropped" } else { "kept" },
-        limits.max_late,
-        began.elapsed().as_secs_f64()
-    );
 
     // the route has to be real, and single-frame tweaks may shorten it
-    if let Some(found) = &report.inputs {
-        assert_eq!(frames_into_room_2(&chapter, &start, found), found.len());
-        let polished = improve(&chapter, &start, found);
-        eprintln!("  after improve: {} frames", polished.len());
+    assert_eq!(
+        frames_to(&chapter, &entry.sim, &found, goal),
+        Some(found.len())
+    );
+    let polished = improve(&chapter, &entry.sim, &found);
+    let timer = timer_frames(&chapter, &entry.sim, &polished);
+    eprintln!(
+        "{name}: a route of {} frames on the chapter timer, {timer} after improve, in {seconds:.1} s. the TAS takes {}",
+        timer_frames(&chapter, &entry.sim, &found),
+        timer_frames(&chapter, &tas_entry.sim, &tas_here)
+    );
 
-        // where each route has her after every frame
-        let path = |inputs: &[Input]| {
-            let mut sim = start.clone();
-            let mut players = Vec::new();
-            for &input in inputs {
-                celeste_tas_solver::sim::step_chapter(&mut sim, &chapter, input);
-                players.push(sim.player);
-            }
-            players
-        };
-        let (hers, theirs) = (path(&polished), path(tas));
-        let same_pixel = hers
-            .iter()
-            .zip(&theirs)
-            .filter(|(a, b)| a.position == b.position)
-            .count();
-        eprintln!(
-            "  on the same pixel as the TAS for {same_pixel} of {} frames",
-            theirs.len()
-        );
+    let whole = [entry.inputs.clone(), polished.clone()].concat();
+    let tas_whole = [tas_entry.inputs.clone(), tas_here.clone()].concat();
+    eprintln!(
+        "{name}: Studio shows {} as she gets out, {} for the TAS",
+        timer_shown(&chapter, &chapter_start, &whole, goal),
+        timer_shown(&chapter, &chapter_start, &tas_whole, goal)
+    );
 
-        // how she leaves matters for the next room
-        let leaving = |player: &celeste_tas_solver::player::Player| {
-            format!(
-                "at ({}, {}) going ({:.0}, {:.0}) with {} dashes and {:.0} stamina",
-                player.position.x,
-                player.position.y,
-                player.speed.x,
-                player.speed.y,
-                player.dashes,
-                player.stamina
-            )
-        };
-        eprintln!("  she leaves {}", leaving(hers.last().expect("a route")));
-        eprintln!(
-            "  the TAS leaves {}",
-            leaving(theirs.last().expect("a route"))
-        );
+    // how she leaves matters for the next room
+    let leaves = after(&chapter, &entry.sim, &polished);
+    let tas_leaves = after(&chapter, &tas_entry.sim, &tas_here);
+    eprintln!("{name}: she leaves {}", describe(&leaves));
+    eprintln!("{name}: the TAS leaves {}", describe(&tas_leaves));
 
-        // chapter 1 opens with 1 frame and then 88 before she can move
-        let file = format!(
-            "# room 1 in {} frames, found by the search\nconsole load 1\n   1\n\n#Start\n  88\n\n#lvl_1\n{}  60\n",
-            polished.len(),
-            celeste_tas_solver::tas::tas_lines(&polished)
-        );
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/routes/1A_lvl_1.tas");
-        std::fs::create_dir_all(path.parent().expect("the path has a folder"))
-            .expect("could not make the routes folder");
-        std::fs::write(&path, file).expect("could not write the route");
-        eprintln!("  written to {}", path.display());
+    // chapter 1 opens with 1 frame and then 88 before she can move
+    let file = format!(
+        "# {name} in {timer} frames on the chapter timer, found by the search\nconsole load 1\n   1\n\n#Start\n  88\n\n{ROUTE_LABEL}\n{}  60\n",
+        tas_lines(&whole)
+    );
+    let arrived = if after_route.is_some() {
+        "_after_route"
+    } else {
+        ""
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("target/routes/1A_{name}{arrived}.tas"));
+    std::fs::create_dir_all(path.parent().expect("the path has a folder"))
+        .expect("could not make the routes folder");
+    std::fs::write(&path, file).expect("could not write the route");
+    eprintln!("{name}: written to {}", path.display());
+}
+
+// checks, on the states a search of a room carries, that the inputs the rules skip lead nowhere new:
+// ROOM=lvl_2 cargo test --release --test search the_input_rules_hold_in_a_room -- --ignored --nocapture
+#[test]
+#[ignore]
+fn the_input_rules_hold_in_a_room() {
+    let chapter = or_skip!(common::chapter_1a());
+    let (name, entry, _, goal) = room_as_the_tas_plays_it(&chapter);
+
+    match check_input_rules(&chapter, &entry.sim, goal, search_limits()) {
+        Ok(checked) => eprintln!("{name}: {checked} states checked, none lost by the rules"),
+        Err(lost) => panic!("{name}: {lost}"),
     }
-
-    let fates = trace_route(&chapter, &start, tas, goal, limits);
-    eprintln!("  the TAS: {}", fate_letters(&fates));
 }

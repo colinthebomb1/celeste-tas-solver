@@ -41,10 +41,10 @@ pub struct Limits {
     pub max_late: Option<usize>,
     // keeps only this many states each frame, the ones nearest the goal
     pub nearest: Option<usize>,
-    // keeps at most this many states for each pixel, dash count and stamina level
-    pub per_place: Option<usize>,
     // tries every input from every state, to check the rules that skip some
     pub all_inputs: bool,
+    // each frame, keeps one of the new states that differ only in where they are inside a pixel
+    pub drop_twins: bool,
 }
 
 // drops any state that could not reach the goal in time, even on the shortest path at top speed
@@ -101,6 +101,8 @@ struct Bucket {
     // both zero unless a wallboost can still happen
     wallboost_dir: i8,
     wallboost_frames_left: i32,
+    // how many climb jumps her stamina still pays for
+    climb_jumps_left: i32,
 }
 
 fn frames(seconds: f32) -> i32 {
@@ -151,11 +153,21 @@ fn bucket(chapter: &Chapter, sim: &Sim) -> Bucket {
         } else {
             0
         },
+        climb_jumps_left: (player.stamina / CLIMB_JUMP_COST).floor() as i32,
     }
 }
 
+// the fingerprint shared by states that differ only in where they are inside a pixel
+fn twin(bucket: &Bucket, sim: &Sim) -> u64 {
+    fingerprint(&Bucket {
+        x: sim.player.position.x,
+        y: sim.player.position.y,
+        ..*bucket
+    })
+}
+
 // how a state was reached: the link of the state before it, and the input pressed
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Link {
     parent: Option<usize>,
     input: Input,
@@ -223,63 +235,6 @@ fn pixels_to_goal(distances: &Option<DistanceMap>, sim: &Sim) -> Option<u32> {
     distances.as_ref()?.to_goal(sim.player.position)
 }
 
-// where she is and what she has left. states that match on these share a limit
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
-    x: i32,
-    y: i32,
-    dashes: u8,
-    // how many climb jumps her stamina still pays for
-    climb_jumps_left: i32,
-}
-
-fn place(sim: &Sim) -> Place {
-    let player = &sim.player;
-    Place {
-        x: player.position.x,
-        y: player.position.y,
-        dashes: player.dashes,
-        climb_jumps_left: (player.stamina / CLIMB_JUMP_COST).floor() as i32,
-    }
-}
-
-// a state the search has not dropped yet, kept small so that thousands sort quickly
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Pick {
-    place: Place,
-    speed_x: f32,
-    // where its full state is: which run of the frame's stepping, and where in that run
-    run: usize,
-    index: usize,
-}
-
-// keeps at most this many states for each place, spread from the slowest to the fastest
-fn keep_variety(mut picks: Vec<Pick>, most: usize) -> Vec<Pick> {
-    // both sorts leave ties in the order they were found, so the result is always the same
-    picks.sort_by_key(|pick| pick.place);
-
-    let mut kept = Vec::new();
-    for group in picks.chunk_by(|a, b| a.place == b.place) {
-        if group.len() <= most {
-            kept.extend_from_slice(group);
-            continue;
-        }
-
-        let mut by_speed = group.to_vec();
-        by_speed.sort_by(|a, b| a.speed_x.total_cmp(&b.speed_x));
-        let last = by_speed.len() - 1;
-        for pick in 0..most {
-            let index = match most {
-                1 => last / 2,
-                _ => pick * last / (most - 1),
-            };
-            kept.push(by_speed[index]);
-        }
-    }
-
-    kept
-}
-
 // keeps the states nearest the goal, up to this many
 fn keep_nearest(states: &mut Vec<(Sim, Link)>, most: usize, distances: &Option<DistanceMap>) {
     if states.len() <= most {
@@ -297,8 +252,9 @@ fn keep_nearest(states: &mut Vec<(Sim, Link)>, most: usize, distances: &Option<D
 struct Candidate {
     sim: Sim,
     link: Link,
-    // of its bucket
+    // of its bucket, and of the bucket it shares with its twins
     fingerprint: u64,
+    twin: u64,
     // held in place by the freeze at the start of a dash, which is not the same as being behind
     held_still: bool,
 }
@@ -365,7 +321,8 @@ impl Step<'_> {
                 }
 
                 // only the first input from a state to reach a bucket can be kept
-                let fingerprint = fingerprint(&bucket(self.chapter, &after));
+                let bucket = bucket(self.chapter, &after);
+                let fingerprint = fingerprint(&bucket);
                 let repeat = expanded.candidates[siblings..]
                     .iter()
                     .any(|sibling| sibling.fingerprint == fingerprint);
@@ -375,10 +332,12 @@ impl Step<'_> {
 
                 let held_still =
                     after.player.freeze_timer > 0.0 || after.player.state == State::DashStart;
+                let twin = twin(&bucket, &after);
                 expanded.candidates.push(Candidate {
                     sim: after,
                     link,
                     fingerprint,
+                    twin,
                     held_still,
                 });
             }
@@ -415,13 +374,15 @@ impl Frontier {
         }
     }
 
-    // steps every state alive by every input. returns the route of the first to reach stop_at
+    // steps every state alive by every input. returns the route of the first to reach stop_at,
+    // and what became of the states like the one being watched
     fn advance(
         &mut self,
         chapter: &Chapter,
         stop_at: Option<Goal>,
         frame: usize,
-    ) -> Option<Vec<Input>> {
+        watch: Option<u64>,
+    ) -> (Option<Vec<Input>>, Fate) {
         let step = Step {
             chapter,
             limits: self.limits,
@@ -439,45 +400,69 @@ impl Frontier {
             .collect();
 
         if let Some(link) = runs.iter().find_map(|run| run.reached_goal) {
-            return Some(route_to(&self.links, link));
+            return (Some(route_to(&self.links, link)), Fate::NotReached);
         }
 
-        // only a small record of each candidate is passed around until it is known which are kept
-        let mut picks = Vec::new();
+        // the furthest any state like the watched one gets, and the ones still in the running
+        let mut fate = Fate::NotReached;
+        let mut like_her: Vec<Link> = Vec::new();
+
+        // where each candidate still in the running is: its run, and its place in that run
+        let mut picks: Vec<(usize, usize)> = Vec::new();
+        let mut twins = NumberMap::default();
         for (run, expanded) in runs.iter().enumerate() {
             for (index, candidate) in expanded.candidates.iter().enumerate() {
+                let watched = watch == Some(candidate.twin);
+
                 if !candidate.held_still {
                     let behind = frames_behind(&mut self.first_at, &candidate.sim, frame);
                     if self.limits.max_late.is_some_and(|most| behind > most) {
+                        if watched {
+                            fate = fate.max(Fate::Late);
+                        }
                         continue;
                     }
                 }
 
-                if let Entry::Vacant(unseen) = self.seen.entry(candidate.fingerprint) {
-                    unseen.insert(frame);
-                    picks.push(Pick {
-                        place: place(&candidate.sim),
-                        speed_x: candidate.sim.player.speed.x,
-                        run,
-                        index,
-                    });
+                match self.seen.entry(candidate.fingerprint) {
+                    Entry::Occupied(first) => {
+                        if watched && *first.get() < frame {
+                            fate = fate.max(Fate::ReachedSooner);
+                        }
+                    }
+                    Entry::Vacant(unseen) => {
+                        unseen.insert(frame);
+                        if self.limits.drop_twins && twins.insert(candidate.twin, ()).is_some() {
+                            continue;
+                        }
+
+                        picks.push((run, index));
+                        if watched {
+                            like_her.push(candidate.link);
+                        }
+                    }
                 }
             }
         }
 
-        if let Some(most) = self.limits.per_place {
-            picks = keep_variety(picks, most);
-        }
-
         let mut next: Vec<(Sim, Link)> = picks
             .iter()
-            .map(|pick| {
-                let candidate = &runs[pick.run].candidates[pick.index];
+            .map(|&(run, index)| {
+                let candidate = &runs[run].candidates[index];
                 (candidate.sim.clone(), candidate.link)
             })
             .collect();
         if let Some(most) = self.limits.nearest {
             keep_nearest(&mut next, most, &self.distances);
+
+            let before = like_her.len();
+            like_her.retain(|link| next.iter().any(|(_, kept)| kept == link));
+            if before > 0 && like_her.is_empty() {
+                fate = fate.max(Fate::TooFar);
+            }
+        }
+        if !like_her.is_empty() {
+            fate = Fate::Kept;
         }
 
         // only the states kept get a link
@@ -486,7 +471,7 @@ impl Frontier {
             self.links.push(link);
             self.alive.push((sim, Some(self.links.len() - 1)));
         }
-        None
+        (None, fate)
     }
 
     fn can_go_on(&self) -> bool {
@@ -500,7 +485,7 @@ pub fn bucket_search(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits)
     let mut states_per_frame = Vec::new();
 
     for frame in 1..=limits.max_frames {
-        let found = frontier.advance(chapter, Some(goal), frame);
+        let (found, _) = frontier.advance(chapter, Some(goal), frame, None);
         states_per_frame.push(frontier.alive.len());
 
         if found.is_some() || !frontier.can_go_on() {
@@ -517,51 +502,59 @@ pub fn bucket_search(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits)
     }
 }
 
-// how the search stands against one frame of a known route
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pace {
-    // the search was in the route's bucket sooner
-    Ahead,
-    // it got there on this frame
-    Level,
-    // it never got there, so the pruning lost this line
-    Lost,
+// what the search did, on one frame, with the states like a known route's. the order is how
+// far they got before being dropped
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fate {
+    // nothing the search stepped led to where she is
+    NotReached,
+    // dropped for arriving too long after another state
+    Late,
+    // the search was in her bucket on an earlier frame, so it is ahead of her
+    ReachedSooner,
+    // dropped by the cap, as too far from the goal
+    TooFar,
+    Kept,
 }
 
-// plays a known route beside the search to see whether the pruning loses it
-pub fn follow_route(
+// plays a known route beside the search and says, for each frame, what the search did with her.
+// she is put back whenever she is dropped, so every frame is judged on its own
+pub fn trace_route(
     chapter: &Chapter,
     start: &Sim,
     route: &[Input],
     goal: Goal,
     limits: Limits,
-) -> Vec<Pace> {
+) -> Vec<Fate> {
     let mut frontier = Frontier::new(chapter, start, goal, limits);
     let mut on_route = start.clone();
-    let mut paces = Vec::new();
+    let mut fates = Vec::new();
 
     for (frame, &input) in (1..=limits.max_frames).zip(route) {
-        frontier.advance(chapter, None, frame);
         step_chapter(&mut on_route, chapter, input);
-
         let over = on_route.player.dead || on_route.player.finished || on_route.in_transition();
         if over {
             break;
         }
 
-        let route_bucket = fingerprint(&bucket(chapter, &on_route));
-        paces.push(match frontier.seen.get(&route_bucket) {
-            Some(&reached) if reached < frame => Pace::Ahead,
-            Some(_) => Pace::Level,
-            None => Pace::Lost,
-        });
+        let her_bucket = bucket(chapter, &on_route);
+        let like_her = twin(&her_bucket, &on_route);
+        let (_, fate) = frontier.advance(chapter, None, frame, Some(like_her));
+        fates.push(fate);
 
+        if fate != Fate::Kept {
+            frontier
+                .seen
+                .entry(fingerprint(&her_bucket))
+                .or_insert(frame);
+            frontier.alive.push((on_route.clone(), None));
+        }
         if !frontier.can_go_on() {
             break;
         }
     }
 
-    paces
+    fates
 }
 
 #[cfg(test)]
@@ -588,8 +581,8 @@ mod tests {
         cut: None,
         max_late: None,
         nearest: None,
-        per_place: None,
         all_inputs: false,
+        drop_twins: false,
     };
 
     // 88 px wide, with a floor whose top is y = 176
@@ -751,9 +744,9 @@ mod tests {
     fn the_search_keeps_up_with_a_route_it_could_have_found() {
         let chapter = row_of_rooms();
         let start = Sim::new(&chapter, 0, at(40, 176));
-        let paces = follow_route(&chapter, &start, &[RIGHT; 5], Goal::Room(1), LIMITS);
+        let fates = trace_route(&chapter, &start, &[RIGHT; 5], Goal::Room(1), LIMITS);
 
-        assert_eq!(paces, vec![Pace::Level; 5]);
+        assert_eq!(fates, vec![Fate::Kept; 5]);
     }
 
     #[test]
@@ -761,10 +754,14 @@ mod tests {
         let chapter = row_of_rooms();
         let start = Sim::new(&chapter, 0, at(40, 176));
         let dawdling = [vec![NONE; 2], vec![RIGHT; 3]].concat();
-        let paces = follow_route(&chapter, &start, &dawdling, Goal::Room(1), LIMITS);
+        let fates = trace_route(&chapter, &start, &dawdling, Goal::Room(1), LIMITS);
 
-        // the search made the same moves two frames sooner
-        assert_eq!(paces, vec![Pace::Ahead; 5]);
+        // the search made the same moves two frames sooner, so it never needs her
+        assert_eq!(fates[0], Fate::ReachedSooner);
+        assert!(
+            fates.iter().all(|fate| *fate >= Fate::ReachedSooner),
+            "{fates:?}"
+        );
     }
 
     #[test]
@@ -775,8 +772,8 @@ mod tests {
             panic!("running should get her out");
         };
 
-        let paces = follow_route(&chapter, &start, &[RIGHT; 60], Goal::Room(1), LIMITS);
-        assert_eq!(paces.len(), frames - 1);
+        let fates = trace_route(&chapter, &start, &[RIGHT; 60], Goal::Room(1), LIMITS);
+        assert_eq!(fates.len(), frames - 1);
     }
 
     #[test]
@@ -788,7 +785,7 @@ mod tests {
             ..LIMITS
         };
         assert_eq!(
-            follow_route(&chapter, &start, &[RIGHT; 5], Goal::Room(1), limits).len(),
+            trace_route(&chapter, &start, &[RIGHT; 5], Goal::Room(1), limits).len(),
             3
         );
     }
@@ -955,70 +952,8 @@ mod tests {
             ..LIMITS
         };
 
-        let paces = follow_route(&chapter, &start, &[dash; 7], Goal::Room(1), strict);
-        assert!(!paces.contains(&Pace::Lost), "{paces:?}");
-    }
-
-    // a record of a state on the floor at this x, the nth one found
-    fn pick_at(chapter: &Chapter, x: i32, speed_x: f32, index: usize) -> Pick {
-        Pick {
-            place: place(&Sim::new(chapter, 0, at(x, 176))),
-            speed_x,
-            run: 0,
-            index,
-        }
-    }
-
-    fn speeds(picks: &[Pick]) -> Vec<f32> {
-        picks.iter().map(|pick| pick.speed_x).collect()
-    }
-
-    #[test]
-    fn one_place_keeps_a_spread_from_its_slowest_state_to_its_fastest() {
-        let chapter = row_of_rooms();
-        let picks: Vec<Pick> = [40.0, 10.0, 60.0, 20.0, 50.0, 30.0]
-            .into_iter()
-            .enumerate()
-            .map(|(index, speed)| pick_at(&chapter, 40, speed, index))
-            .collect();
-
-        assert_eq!(speeds(&keep_variety(picks, 3)), vec![10.0, 30.0, 60.0]);
-    }
-
-    #[test]
-    fn a_place_with_few_states_keeps_them_all_in_the_order_found() {
-        let chapter = row_of_rooms();
-        let picks = vec![
-            pick_at(&chapter, 40, 20.0, 0),
-            pick_at(&chapter, 40, 10.0, 1),
-        ];
-
-        assert_eq!(speeds(&keep_variety(picks, 3)), vec![20.0, 10.0]);
-    }
-
-    #[test]
-    fn what_she_has_left_makes_it_a_different_place() {
-        let chapter = row_of_rooms();
-        let fresh = Sim::new(&chapter, 0, at(40, 176));
-        let mut no_dash = fresh.clone();
-        no_dash.player.dashes = 0;
-        let mut tired = fresh.clone();
-        tired.player.stamina = 50.0;
-        let elsewhere = Sim::new(&chapter, 0, at(41, 176));
-
-        let picks: Vec<Pick> = [fresh, no_dash, tired, elsewhere]
-            .iter()
-            .enumerate()
-            .map(|(index, sim)| Pick {
-                place: place(sim),
-                speed_x: 0.0,
-                run: 0,
-                index,
-            })
-            .collect();
-
-        // one each, though all but the last stand on the same pixel
-        assert_eq!(keep_variety(picks, 1).len(), 4);
+        let fates = trace_route(&chapter, &start, &[dash; 7], Goal::Room(1), strict);
+        assert_eq!(fates, vec![Fate::Kept; 7]);
     }
 
     #[test]
@@ -1071,7 +1006,7 @@ mod tests {
                 checked += 1;
             }
 
-            frontier.advance(chapter, None, frame);
+            frontier.advance(chapter, None, frame, None);
             if !frontier.can_go_on() {
                 break;
             }
@@ -1105,7 +1040,7 @@ mod tests {
         let limits = Limits {
             max_frames: 40,
             nearest: Some(120),
-            per_place: Some(2),
+            drop_twins: true,
             ..LIMITS
         };
 
@@ -1137,7 +1072,7 @@ mod tests {
         let limits = Limits {
             max_frames: 25,
             nearest: Some(300),
-            per_place: Some(2),
+            drop_twins: true,
             max_late: Some(4),
             ..LIMITS
         };
@@ -1155,6 +1090,121 @@ mod tests {
         assert_eq!(alone.len(), 25);
         assert_eq!(on_threads(2), alone);
         assert_eq!(on_threads(7), alone);
+    }
+
+    #[test]
+    fn states_that_differ_only_inside_the_pixel_are_twins() {
+        let chapter = row_of_rooms();
+        let here = Sim::new(&chapter, 0, at(40, 176));
+        let mut nudged = here.clone();
+        nudged.player.subpixel.x = 0.3;
+        let mut faster = here.clone();
+        faster.player.speed.x = 30.0;
+
+        let twin_of = |sim: &Sim| twin(&bucket(&chapter, sim), sim);
+        assert_ne!(bucket(&chapter, &here), bucket(&chapter, &nudged));
+        assert_eq!(twin_of(&here), twin_of(&nudged));
+        assert_ne!(twin_of(&here), twin_of(&faster));
+    }
+
+    #[test]
+    fn stamina_that_pays_for_fewer_climb_jumps_is_a_different_bucket() {
+        let chapter = row_of_rooms();
+        let fresh = Sim::new(&chapter, 0, at(40, 176));
+        let mut a_little_used = fresh.clone();
+        a_little_used.player.stamina -= 1.0;
+        let mut tired = fresh.clone();
+        tired.player.stamina = 50.0;
+
+        assert_ne!(bucket(&chapter, &fresh), bucket(&chapter, &tired));
+        // 109 still pays for three climb jumps, and so does 82.5
+        let mut one_jump_spent = fresh.clone();
+        one_jump_spent.player.stamina = 82.5;
+        assert_eq!(
+            bucket(&chapter, &a_little_used),
+            bucket(&chapter, &one_jump_spent)
+        );
+    }
+
+    #[test]
+    fn dropping_twins_leaves_one_state_for_each_kind_of_twin() {
+        let chapter = playground();
+        let start = Sim::new(&chapter, 0, at(12, 64));
+        let limits = Limits {
+            max_frames: 12,
+            nearest: Some(2_000),
+            drop_twins: true,
+            ..LIMITS
+        };
+        let mut frontier = Frontier::new(&chapter, &start, Goal::Finish, limits);
+
+        for frame in 1..=limits.max_frames {
+            frontier.advance(&chapter, None, frame, None);
+
+            let mut twins: Vec<u64> = frontier
+                .alive
+                .iter()
+                .map(|(sim, _)| twin(&bucket(&chapter, sim), sim))
+                .collect();
+            let states = twins.len();
+            twins.sort();
+            twins.dedup();
+            assert_eq!(twins.len(), states, "frame {frame} kept two twins");
+        }
+    }
+
+    #[test]
+    fn dropping_twins_carries_fewer_states() {
+        let chapter = playground();
+        let start = Sim::new(&chapter, 0, at(12, 64));
+        let limits = Limits {
+            max_frames: 7,
+            ..LIMITS
+        };
+        let without_twins = Limits {
+            drop_twins: true,
+            ..limits
+        };
+
+        let total = |limits| {
+            bucket_search(&chapter, &start, Goal::Finish, limits)
+                .states_per_frame
+                .iter()
+                .sum::<usize>()
+        };
+        assert!(total(without_twins) < total(limits));
+    }
+
+    #[test]
+    fn the_trace_says_when_the_cap_drops_her_for_being_too_far() {
+        // the goal is to the right and she walks left, with room in the cap for one state
+        let chapter = row_of_rooms();
+        let start = Sim::new(&chapter, 0, at(40, 176));
+        let left = Input { move_x: -1, ..NONE };
+        let limits = Limits {
+            nearest: Some(1),
+            ..LIMITS
+        };
+
+        let fates = trace_route(&chapter, &start, &[left; 10], Goal::Room(1), limits);
+        assert_eq!(fates.last(), Some(&Fate::TooFar), "{fates:?}");
+    }
+
+    #[test]
+    fn the_trace_says_when_she_is_dropped_as_late() {
+        // she stands still for two frames and then walks where others already have
+        let chapter = row_of_rooms();
+        let start = Sim::new(&chapter, 0, at(40, 176));
+        let dawdling = [vec![NONE; 6], vec![RIGHT; 12]].concat();
+        let limits = Limits {
+            max_frames: 18,
+            max_late: Some(2),
+            nearest: Some(500),
+            ..LIMITS
+        };
+
+        let fates = trace_route(&chapter, &start, &dawdling, Goal::Room(1), limits);
+        assert!(fates.contains(&Fate::Late), "{fates:?}");
     }
 
     // needs the game, and is slow without --release:
@@ -1177,8 +1227,8 @@ mod tests {
         let limits = Limits {
             max_frames: 200,
             max_late: Some(4),
-            nearest: Some(5_000),
-            per_place: Some(8),
+            nearest: Some(20_000),
+            drop_twins: true,
             ..LIMITS
         };
         let every_input = Limits {

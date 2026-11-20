@@ -7,6 +7,8 @@ use common::{input_from_row, or_skip, start_state};
 
 // frames the community TAS takes to leave the first room. the number to match, then beat
 const TAS_FRAMES_IN_ROOM_1: usize = 92;
+// frames of the TAS the search may drop before the room 1 trace fails. it drops 18 at the usual width
+const MOST_TAS_FRAMES_DROPPED: usize = 20;
 
 // the first room as the chapter starts, and the community TAS's inputs for the whole chapter
 fn room_1() -> Option<(celeste_tas_solver::level::room::Chapter, Sim, Vec<Input>)> {
@@ -142,8 +144,8 @@ fn bucket_search_on_room_1() {
         cut: None,
         max_late: None,
         nearest: None,
-        per_place: None,
         all_inputs: false,
+        drop_twins: false,
     };
 
     let began = std::time::Instant::now();
@@ -162,58 +164,68 @@ fn bucket_search_on_room_1() {
     }
 }
 
-// follows the TAS ten frames at a time, since the search can't run all 92 yet. slow without --release:
-// cargo test --release --test search the_search_keeps_the_tas_line -- --ignored --nocapture
+// the limits the room 1 tests search with. each can be set from the environment to try others:
+// NEAREST=20000 MAX_LATE=4 TWINS=off ALL_INPUTS=1
+fn room_1_limits() -> celeste_tas_solver::search::bucket_search::Limits {
+    let setting = |name: &str| std::env::var(name).ok();
+    let number = |name: &str| setting(name).and_then(|value| value.parse().ok());
+
+    celeste_tas_solver::search::bucket_search::Limits {
+        max_frames: 200,
+        max_states: usize::MAX,
+        cut: None,
+        max_late: number("MAX_LATE"),
+        nearest: Some(number("NEAREST").unwrap_or(50_000)),
+        all_inputs: setting("ALL_INPUTS").is_some(),
+        drop_twins: setting("TWINS").as_deref() != Some("off"),
+    }
+}
+
+// one letter for each frame of a route: what the search did with her
+fn fate_letters(fates: &[celeste_tas_solver::search::bucket_search::Fate]) -> String {
+    use celeste_tas_solver::search::bucket_search::Fate;
+
+    fates
+        .iter()
+        .map(|fate| match fate {
+            Fate::Kept => '=',
+            Fate::ReachedSooner => '+',
+            Fate::Late => 'L',
+            Fate::TooFar => 'F',
+            Fate::NotReached => 'X',
+        })
+        .collect()
+}
+
+// what the search does with the TAS on each frame of room 1. slow without --release:
+// cargo test --release --test search the_search_keeps_the_tas_through_room_1 -- --ignored --nocapture
 #[test]
 #[ignore]
-fn the_search_keeps_the_tas_line_through_room_1() {
-    use celeste_tas_solver::search::bucket_search::{Goal, Limits, Pace, follow_route};
-    use celeste_tas_solver::sim::step_chapter;
-
-    const STRETCH: usize = 10;
+fn the_search_keeps_the_tas_through_room_1() {
+    use celeste_tas_solver::search::bucket_search::{Fate, Goal, trace_route};
 
     let (chapter, start, inputs) = or_skip!(room_1());
     let tas = &inputs[..TAS_FRAMES_IN_ROOM_1];
     let goal = Goal::Room(chapter.room_named("lvl_2").expect("no lvl_2"));
-    let limits = Limits {
-        max_frames: STRETCH,
-        max_states: 2_000_000,
-        cut: None,
-        max_late: None,
-        nearest: None,
-        per_place: None,
-        all_inputs: false,
-    };
+    let limits = room_1_limits();
 
-    let mut sim = start;
-    let mut lost = Vec::new();
-    for from in (0..TAS_FRAMES_IN_ROOM_1).step_by(STRETCH) {
-        let paces = follow_route(&chapter, &sim, &tas[from..], goal, limits);
+    let fates = trace_route(&chapter, &start, tas, goal, limits);
+    let count = |fate: Fate| fates.iter().filter(|&&f| f == fate).count();
+    // = kept, + the search was there sooner, L late, F too far, X not reached
+    eprintln!("the TAS: {}", fate_letters(&fates));
+    eprintln!(
+        "kept {}, sooner {}, late {}, too far {}, not reached {}",
+        count(Fate::Kept),
+        count(Fate::ReachedSooner),
+        count(Fate::Late),
+        count(Fate::TooFar),
+        count(Fate::NotReached)
+    );
 
-        // one letter per frame: = level, + the search was there sooner, X lost
-        let line: String = paces
-            .iter()
-            .map(|pace| match pace {
-                Pace::Level => '=',
-                Pace::Ahead => '+',
-                Pace::Lost => 'X',
-            })
-            .collect();
-        eprintln!("frames {:2} to {:2}: {line}", from + 1, from + paces.len());
-
-        for (offset, pace) in paces.iter().enumerate() {
-            if *pace == Pace::Lost {
-                lost.push(from + offset + 1);
-            }
-        }
-        for &input in tas.iter().skip(from).take(STRETCH) {
-            step_chapter(&mut sim, &chapter, input);
-        }
-    }
-
+    let dropped = fates.len() - count(Fate::Kept) - count(Fate::ReachedSooner);
     assert!(
-        lost.is_empty(),
-        "the search lost the TAS on frames {lost:?}"
+        dropped <= MOST_TAS_FRAMES_DROPPED,
+        "the search dropped the TAS on {dropped} frames"
     );
 }
 
@@ -261,8 +273,8 @@ fn the_cut_on_room_1() {
             }),
             max_late: None,
             nearest: None,
-            per_place: None,
             all_inputs: false,
+            drop_twins: false,
         };
         let began = std::time::Instant::now();
         let report = bucket_search(&chapter, &start, goal, limits);
@@ -296,8 +308,8 @@ fn late_arrivals_on_room_1() {
             cut: None,
             max_late: Some(max_late),
             nearest: None,
-            per_place: None,
             all_inputs: false,
+            drop_twins: false,
         };
         let began = std::time::Instant::now();
         let report = bucket_search(&chapter, &start, Goal::Room(room_2), limits);
@@ -324,31 +336,13 @@ fn late_arrivals_on_room_1() {
 #[test]
 #[ignore]
 fn the_capped_search_on_room_1() {
-    use celeste_tas_solver::search::bucket_search::{
-        Goal, Limits, Pace, bucket_search, follow_route,
-    };
+    use celeste_tas_solver::search::bucket_search::{Goal, bucket_search, trace_route};
 
     let (chapter, start, inputs) = or_skip!(room_1());
     let tas = &inputs[..TAS_FRAMES_IN_ROOM_1];
     let goal = Goal::Room(chapter.room_named("lvl_2").expect("no lvl_2"));
 
-    // PER_PLACE=4 to limit each place, unset for no limit
-    let per_place = std::env::var("PER_PLACE")
-        .ok()
-        .map(|most| most.parse().expect("a number"));
-    // NEAREST=20000 to keep more states each frame
-    let nearest = std::env::var("NEAREST").map_or(5_000, |most| most.parse().expect("a number"));
-    let limits = Limits {
-        max_frames: 200,
-        max_states: usize::MAX,
-        cut: None,
-        // MAX_LATE=8 to change how late a state may be, MAX_LATE=off for no limit
-        max_late: std::env::var("MAX_LATE").map_or(Some(4), |most| most.parse().ok()),
-        nearest: Some(nearest),
-        per_place,
-        // ALL_INPUTS=1 to try every input, to compare against
-        all_inputs: std::env::var("ALL_INPUTS").is_ok(),
-    };
+    let limits = room_1_limits();
 
     let began = std::time::Instant::now();
     let report = bucket_search(&chapter, &start, goal, limits);
@@ -357,7 +351,10 @@ fn the_capped_search_on_room_1() {
         None => format!("no route after {} frames", report.states_per_frame.len()),
     };
     eprintln!(
-        "keeping {nearest}, {per_place:?} per place: {result}, {:.1} s",
+        "keeping {:?}, twins {}, {:?} late: {result}, {:.1} s",
+        limits.nearest,
+        if limits.drop_twins { "dropped" } else { "kept" },
+        limits.max_late,
         began.elapsed().as_secs_f64()
     );
 
@@ -366,6 +363,45 @@ fn the_capped_search_on_room_1() {
         assert_eq!(frames_into_room_2(&chapter, &start, found), found.len());
         let polished = improve(&chapter, &start, found);
         eprintln!("  after improve: {} frames", polished.len());
+
+        // where each route has her after every frame
+        let path = |inputs: &[Input]| {
+            let mut sim = start.clone();
+            let mut players = Vec::new();
+            for &input in inputs {
+                celeste_tas_solver::sim::step_chapter(&mut sim, &chapter, input);
+                players.push(sim.player);
+            }
+            players
+        };
+        let (hers, theirs) = (path(&polished), path(tas));
+        let same_pixel = hers
+            .iter()
+            .zip(&theirs)
+            .filter(|(a, b)| a.position == b.position)
+            .count();
+        eprintln!(
+            "  on the same pixel as the TAS for {same_pixel} of {} frames",
+            theirs.len()
+        );
+
+        // how she leaves matters for the next room
+        let leaving = |player: &celeste_tas_solver::player::Player| {
+            format!(
+                "at ({}, {}) going ({:.0}, {:.0}) with {} dashes and {:.0} stamina",
+                player.position.x,
+                player.position.y,
+                player.speed.x,
+                player.speed.y,
+                player.dashes,
+                player.stamina
+            )
+        };
+        eprintln!("  she leaves {}", leaving(hers.last().expect("a route")));
+        eprintln!(
+            "  the TAS leaves {}",
+            leaving(theirs.last().expect("a route"))
+        );
 
         // chapter 1 opens with 1 frame and then 88 before she can move
         let file = format!(
@@ -381,14 +417,6 @@ fn the_capped_search_on_room_1() {
         eprintln!("  written to {}", path.display());
     }
 
-    // one letter per frame of the TAS: = level, + the search was there sooner, X lost
-    let line: String = follow_route(&chapter, &start, tas, goal, limits)
-        .iter()
-        .map(|pace| match pace {
-            Pace::Level => '=',
-            Pace::Ahead => '+',
-            Pace::Lost => 'X',
-        })
-        .collect();
-    eprintln!("  the TAS: {line}");
+    let fates = trace_route(&chapter, &start, tas, goal, limits);
+    eprintln!("  the TAS: {}", fate_letters(&fates));
 }

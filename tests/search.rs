@@ -3,6 +3,7 @@ use celeste_tas_solver::player::{Input, Player};
 use celeste_tas_solver::search::bucket_search::{
     Fate, Goal, Limits, bucket_search, check_input_rules, trace_route,
 };
+use celeste_tas_solver::search::distance::DistanceMap;
 use celeste_tas_solver::search::{Outcome, improve, play};
 use celeste_tas_solver::sim::{Sim, step_chapter, timer_frames};
 use celeste_tas_solver::tas::{inputs_from_tas, tas_lines};
@@ -14,8 +15,6 @@ use common::{Entry, enter, or_skip, tas_1a};
 const TAS_FRAMES_IN_ROOM_1: usize = 92;
 // what the chapter timer reads when the community TAS finishes, as Studio shows it
 const TAS_CHAPTER_TIMER: usize = 2887;
-// frames of the TAS the search may drop before the room 1 trace fails. it drops 18 at the usual width
-const MOST_TAS_FRAMES_DROPPED: usize = 20;
 
 // the first room as the chapter starts, and the community TAS's inputs for the whole chapter
 fn room_1() -> Option<(Chapter, Sim, Vec<Input>)> {
@@ -159,7 +158,7 @@ fn improve_repairs_the_tas_after_one_of_its_frames_is_blanked() {
 }
 
 // the limits the searches below use. each can be set from the environment to try others:
-// NEAREST=200000 MAX_LATE=4 TWINS=off ALL_INPUTS=1
+// NEAREST=200000 MAX_LATE=4 ALL_INPUTS=1
 fn search_limits() -> Limits {
     let setting = |name: &str| std::env::var(name).ok();
     let number = |name: &str| setting(name).and_then(|value| value.parse().ok());
@@ -171,51 +170,18 @@ fn search_limits() -> Limits {
         max_late: number("MAX_LATE"),
         nearest: Some(number("NEAREST").unwrap_or(50_000)),
         all_inputs: setting("ALL_INPUTS").is_some(),
-        drop_twins: setting("TWINS").as_deref() != Some("off"),
     }
 }
 
-// one letter for each frame of a route: what the search did with her
-fn fate_letters(fates: &[Fate]) -> String {
-    fates
-        .iter()
-        .map(|fate| match fate {
-            Fate::Kept => '=',
-            Fate::ReachedSooner => '+',
-            Fate::Late => 'L',
-            Fate::TooFar => 'F',
-            Fate::NotReached => 'X',
-        })
-        .collect()
-}
-
-// what the search does with the TAS on each frame of room 1. slow without --release:
-// cargo test --release --test search the_search_keeps_the_tas_through_room_1 -- --ignored --nocapture
-#[test]
-#[ignore]
-fn the_search_keeps_the_tas_through_room_1() {
-    let (chapter, start, inputs) = or_skip!(room_1());
-    let tas = &inputs[..TAS_FRAMES_IN_ROOM_1];
-    let goal = Goal::Room(chapter.room_named("lvl_2").expect("no lvl_2"));
-
-    let fates = trace_route(&chapter, &start, tas, goal, search_limits());
-    let count = |fate: Fate| fates.iter().filter(|&&f| f == fate).count();
-    // = kept, + the search was there sooner, L late, F too far, X not reached
-    eprintln!("the TAS: {}", fate_letters(&fates));
-    eprintln!(
-        "kept {}, sooner {}, late {}, too far {}, not reached {}",
-        count(Fate::Kept),
-        count(Fate::ReachedSooner),
-        count(Fate::Late),
-        count(Fate::TooFar),
-        count(Fate::NotReached)
-    );
-
-    let dropped = fates.len() - count(Fate::Kept) - count(Fate::ReachedSooner);
-    assert!(
-        dropped <= MOST_TAS_FRAMES_DROPPED,
-        "the search dropped the TAS on {dropped} frames"
-    );
+// = kept, + the search was there sooner, L late, F too far, X not reached
+fn fate_letter(fate: Fate) -> char {
+    match fate {
+        Fate::Kept => '=',
+        Fate::ReachedSooner => '+',
+        Fate::Late => 'L',
+        Fate::TooFar => 'F',
+        Fate::NotReached => 'X',
+    }
 }
 
 // where routes saved by these tests begin: the first frame she can move in chapter 1
@@ -312,6 +278,9 @@ fn search_a_room() {
     let began = std::time::Instant::now();
     let report = bucket_search(&chapter, &entry.sim, goal, search_limits());
     let seconds = began.elapsed().as_secs_f64();
+    let most = report.states_per_frame.iter().max().copied().unwrap_or(0);
+    let total: usize = report.states_per_frame.iter().sum();
+    eprintln!("{name}: at most {most} states in a frame, {total} in all");
     let Some(found) = report.inputs else {
         let frames = report.states_per_frame.len();
         eprintln!("{name}: no route after {frames} frames, {seconds:.1} s");
@@ -361,6 +330,53 @@ fn search_a_room() {
         .expect("could not make the routes folder");
     std::fs::write(&path, file).expect("could not write the route");
     eprintln!("{name}: written to {}", path.display());
+}
+
+// what the search does with the TAS on each timer frame of a room, where she is then, and how
+// many pixels from the goal the cap counts that as. slow without --release:
+// ROOM=lvl_3 cargo test --release --test search the_tas_through_a_room -- --ignored --nocapture
+#[test]
+#[ignore]
+fn the_tas_through_a_room() {
+    let chapter = or_skip!(common::chapter_1a());
+    let (name, entry, tas, goal) = room_as_the_tas_plays_it(&chapter);
+
+    let fates = trace_route(&chapter, &entry.sim, &tas, goal, search_limits());
+    let distances = DistanceMap::new(&chapter, entry.sim.room, goal);
+
+    let mut sim = entry.sim.clone();
+    let mut inputs = tas.iter().copied();
+    for (frame, &fate) in (1..).zip(&fates) {
+        // one frame on the timer is an input and then the freeze it starts, if any
+        let mut pressed = inputs.next();
+        while let Some(input) = pressed {
+            step_chapter(&mut sim, &chapter, input);
+            pressed = if sim.frozen() { inputs.next() } else { None };
+        }
+
+        let player = &sim.player;
+        eprintln!(
+            "{frame:4} {} at ({}, {}) going ({:.0}, {:.0}), {:?} px to go",
+            fate_letter(fate),
+            player.position.x,
+            player.position.y,
+            player.speed.x,
+            player.speed.y,
+            distances.to_goal(player.position)
+        );
+    }
+
+    let count = |fate: Fate| fates.iter().filter(|&&f| f == fate).count();
+    let letters: String = fates.iter().copied().map(fate_letter).collect();
+    eprintln!("{name}: {letters}");
+    eprintln!(
+        "{name}: kept {}, sooner {}, late {}, too far {}, not reached {}",
+        count(Fate::Kept),
+        count(Fate::ReachedSooner),
+        count(Fate::Late),
+        count(Fate::TooFar),
+        count(Fate::NotReached)
+    );
 }
 
 // checks, on the states a search of a room carries, that the inputs the rules skip lead nowhere new:

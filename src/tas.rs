@@ -35,6 +35,25 @@ pub fn tas_lines(inputs: &[Input]) -> String {
     lines
 }
 
+// where the inputs of a route file begin: the first frame she can move in chapter 1
+pub const ROUTE_LABEL: &str = "#lvl_1";
+
+// a TAS file that plays these inputs from the start of chapter 1. if a trace path is given,
+// the game writes what it did on every frame there as it plays, for the desync command to check
+pub fn route_file(title: &str, inputs: &[Input], trace: Option<&str>) -> String {
+    // chapter 1 opens with 1 frame and then 88 before she can move. the last of those is the
+    // first row of a trace, which is the state the simulator starts from
+    let (start_export, end_export) = match trace {
+        Some(path) => (format!("ExportGameInfo {path}\n"), "EndExportGameInfo\n"),
+        None => (String::new(), ""),
+    };
+
+    format!(
+        "# {title}\nconsole load 1\n   1\n\n#Start\n  87\n{start_export}   1\n\n{ROUTE_LABEL}\n{}  60\n{end_export}",
+        tas_lines(inputs)
+    )
+}
+
 // the inputs in a TAS file from the line after this label on, one for each frame.
 // labels, commands and blank lines are skipped
 pub fn inputs_from_tas(text: &str, label: &str) -> Vec<Input> {

@@ -5,7 +5,7 @@ use celeste_tas_solver::search::diagnostics::{Fate, check_input_rules, trace_rou
 use celeste_tas_solver::search::distance::DistanceMap;
 use celeste_tas_solver::search::{Goal, Outcome, improve, play};
 use celeste_tas_solver::sim::{Sim, step_chapter, timer_frames};
-use celeste_tas_solver::tas::{inputs_from_tas, tas_lines};
+use celeste_tas_solver::tas::{ROUTE_LABEL, inputs_from_tas, route_file};
 
 mod common;
 use common::{Entry, enter, or_skip, tas_1a};
@@ -179,9 +179,6 @@ fn fate_letter(fate: Fate) -> char {
     }
 }
 
-// where routes saved by these tests begin: the first frame she can move in chapter 1
-const ROUTE_LABEL: &str = "#lvl_1";
-
 // the room named by ROOM, lvl_1 if it isn't set, as the TAS plays it: how the TAS arrives,
 // its inputs while there, and where it goes next
 fn room_as_the_tas_plays_it(chapter: &Chapter) -> (String, Entry, Vec<Input>, Goal) {
@@ -321,12 +318,8 @@ fn search_a_room() {
     let trace = routes.join(format!("1A_{name}{arrived}_trace.txt"));
     let trace = trace.display().to_string().replace('\\', "/");
 
-    // chapter 1 opens with 1 frame and then 88 before she can move. the last of those is the
-    // first row of the trace, which is the state the simulator starts from
-    let file = format!(
-        "# {name} in {timer} frames on the chapter timer, found by the search\nconsole load 1\n   1\n\n#Start\n  87\nExportGameInfo {trace}\n   1\n\n{ROUTE_LABEL}\n{}  60\nEndExportGameInfo\n",
-        tas_lines(&whole)
-    );
+    let title = format!("{name} in {timer} frames on the chapter timer, found by the search");
+    let file = route_file(&title, &whole, Some(&trace));
     std::fs::create_dir_all(&routes).expect("could not make the routes folder");
     std::fs::write(&path, file).expect("could not write the route");
     eprintln!("{name}: written to {}", path.display());

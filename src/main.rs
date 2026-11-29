@@ -1,11 +1,226 @@
-use celeste_tas_solver::trace::parse_trace;
+use std::io::Write;
+use std::time::Instant;
+
+use celeste_tas_solver::level::room::Chapter;
+use celeste_tas_solver::player::Input;
+use celeste_tas_solver::reference::{Visit, chapter_1a, visits_1a};
+use celeste_tas_solver::search::bucket_search::{Fate, Goal, Limits, bucket_search, trace_route};
+use celeste_tas_solver::search::{Outcome, play};
+use celeste_tas_solver::sim::timer_frames;
+
+const USAGE: &str =
+    "usage: celeste-tas-solver scoreboard [--beam STATES] [--no-trace] [--all | ROOM...]
+
+searches each room of 1A the community TAS goes through, entered the way the TAS enters it,
+and sets the route found beside the TAS's. only the first few rooms are searched, unless --all
+asks for every room or the rooms wanted are named";
+
+// most states carried from one frame to the next, unless --beam says otherwise
+const BEAM: usize = 50_000;
+// rooms searched when none are named and --all isn't given. every room takes a long while
+const FIRST_ROOMS: usize = 5;
+// a search gives up this many frames after the TAS would have been out
+const FRAMES_PAST_THE_TAS: usize = 60;
+
+struct Options {
+    beam: usize,
+    // also follow the TAS through each room, to see what the search does with it
+    trace: bool,
+    // every room the TAS goes through, not only the first few
+    all: bool,
+    // the rooms to search, by name. empty to go by `all`
+    rooms: Vec<String>,
+}
 
 fn main() {
-    let text = std::fs::read_to_string("tests/traces/01_run.txt").unwrap();
-    let frames = parse_trace(&text);
-
-    println!("{} frames", frames.len());
-    for (i, frame) in frames.iter().take(3).enumerate() {
-        println!("{i}: {frame:?}");
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("scoreboard") {
+        give_up(USAGE);
     }
+
+    let mut options = Options {
+        beam: BEAM,
+        trace: true,
+        all: false,
+        rooms: Vec::new(),
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--beam" => match args.next().and_then(|states| states.parse().ok()) {
+                Some(states) => options.beam = states,
+                None => give_up(USAGE),
+            },
+            "--no-trace" => options.trace = false,
+            "--all" => options.all = true,
+            room => options.rooms.push(room.to_string()),
+        }
+    }
+
+    scoreboard(&options);
+}
+
+fn give_up(why: &str) -> ! {
+    eprintln!("{why}");
+    std::process::exit(2);
+}
+
+// what one room's search came to
+struct Score {
+    tas_frames: usize,
+    // frames on the chapter timer of the route found, if there was one
+    found_frames: Option<usize>,
+    most_states: usize,
+    all_states: usize,
+    seconds: f64,
+    // what the search did with the TAS on each of its frames
+    fates: Vec<Fate>,
+}
+
+fn limits(options: &Options, tas_frames: usize) -> Limits {
+    Limits {
+        max_frames: tas_frames + FRAMES_PAST_THE_TAS,
+        max_states: usize::MAX,
+        cut: None,
+        max_late: None,
+        nearest: Some(options.beam),
+        all_inputs: false,
+    }
+}
+
+// whether these inputs end at the goal on their last frame
+fn reaches(chapter: &Chapter, visit: &Visit, inputs: &[Input]) -> bool {
+    match (play(chapter, &visit.entry, inputs), visit.goal) {
+        (Outcome::LeftRoom { frames, to }, Goal::Room(room)) => {
+            to == room && frames == inputs.len()
+        }
+        (Outcome::Finished { frames }, Goal::Finish) => frames == inputs.len(),
+        _ => false,
+    }
+}
+
+fn score(chapter: &Chapter, visit: &Visit, options: &Options) -> Score {
+    let tas_frames = timer_frames(chapter, &visit.entry, &visit.inputs);
+    let limits = limits(options, tas_frames);
+
+    let began = Instant::now();
+    let report = bucket_search(chapter, &visit.entry, visit.goal, limits);
+    let seconds = began.elapsed().as_secs_f64();
+
+    let found_frames = report.inputs.map(|found| {
+        assert!(
+            reaches(chapter, visit, &found),
+            "the search's route does not reach the goal"
+        );
+        timer_frames(chapter, &visit.entry, &found)
+    });
+    let fates = if options.trace {
+        trace_route(chapter, &visit.entry, &visit.inputs, visit.goal, limits)
+    } else {
+        Vec::new()
+    };
+
+    Score {
+        tas_frames,
+        found_frames,
+        most_states: report.states_per_frame.iter().max().copied().unwrap_or(0),
+        all_states: report.states_per_frame.iter().sum(),
+        seconds,
+        fates,
+    }
+}
+
+fn goal_name(chapter: &Chapter, goal: Goal) -> &str {
+    match goal {
+        Goal::Room(room) => &chapter.rooms[room].name,
+        Goal::Finish => "finish",
+    }
+}
+
+fn scoreboard(options: &Options) {
+    let Some(chapter) = chapter_1a() else {
+        give_up("Celeste install could not be found, try setting CELESTE_DIR");
+    };
+    let named = |visit: &Visit| options.rooms.contains(&chapter.rooms[visit.room].name);
+    let wanted = if options.all || !options.rooms.is_empty() {
+        usize::MAX
+    } else {
+        FIRST_ROOMS
+    };
+    let visits: Vec<Visit> = visits_1a(&chapter)
+        .into_iter()
+        .filter(|visit| options.rooms.is_empty() || named(visit))
+        .take(wanted)
+        .collect();
+    if visits.is_empty() {
+        give_up("the TAS goes through no room of that name");
+    }
+
+    println!(
+        "a beam of {} states, giving up {FRAMES_PAST_THE_TAS} frames after the TAS",
+        options.beam
+    );
+    // frames are the chapter timer's. the last five columns count the TAS's frames by what the
+    // search did with her: kept, reached sooner, dropped as late, dropped as too far, never reached
+    println!(
+        "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7}  {:>5} {:>6} {:>5} {:>5} {:>5}",
+        "room",
+        "to",
+        "tas",
+        "found",
+        "diff",
+        "most",
+        "states",
+        "seconds",
+        "kept",
+        "sooner",
+        "late",
+        "far",
+        "lost"
+    );
+
+    let mut scores = Vec::new();
+    for visit in &visits {
+        let score = score(&chapter, visit, options);
+        let count = |fate: Fate| score.fates.iter().filter(|&&f| f == fate).count();
+        let (found, diff) = match score.found_frames {
+            Some(frames) => (
+                frames.to_string(),
+                format!("{:+}", frames as i64 - score.tas_frames as i64),
+            ),
+            None => ("none".to_string(), String::new()),
+        };
+
+        println!(
+            "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7.1}  {:>5} {:>6} {:>5} {:>5} {:>5}",
+            chapter.rooms[visit.room].name,
+            goal_name(&chapter, visit.goal),
+            score.tas_frames,
+            found,
+            diff,
+            score.most_states,
+            score.all_states,
+            score.seconds,
+            count(Fate::Kept),
+            count(Fate::ReachedSooner),
+            count(Fate::Late),
+            count(Fate::TooFar),
+            count(Fate::NotReached)
+        );
+        std::io::stdout().flush().expect("could not write the row");
+        scores.push(score);
+    }
+
+    let solved: Vec<&Score> = scores
+        .iter()
+        .filter(|score| score.found_frames.is_some())
+        .collect();
+    let sum = |frames: fn(&Score) -> usize| solved.iter().map(|score| frames(score)).sum::<usize>();
+    println!(
+        "{} of {} rooms solved. in those, the TAS takes {} frames and the search {}. {:.0} s searching",
+        solved.len(),
+        scores.len(),
+        sum(|score| score.tas_frames),
+        sum(|score| score.found_frames.unwrap_or(0)),
+        scores.iter().map(|score| score.seconds).sum::<f64>()
+    );
 }

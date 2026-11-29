@@ -114,6 +114,17 @@ pub fn step_timer_frame(sim: &mut Sim, chapter: &Chapter, input: Input) -> u8 {
     frozen_frames
 }
 
+// plays out a room transition she has begun, with nothing pressed, until she can move again.
+// gives the frames it took
+pub fn sit_through_transition(sim: &mut Sim, chapter: &Chapter) -> usize {
+    let mut frames = 0;
+    while sim.in_transition() {
+        step_chapter(sim, chapter, Input::default());
+        frames += 1;
+    }
+    frames
+}
+
 // frames the chapter timer counts while these inputs play
 pub fn timer_frames(chapter: &Chapter, start: &Sim, inputs: &[Input]) -> usize {
     let mut sim = start.clone();

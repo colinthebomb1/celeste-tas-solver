@@ -11,7 +11,7 @@ use crate::search::goal::{Goal, reached};
 use crate::search::inputs::InputLists;
 use crate::search::key::{Key, KeySet, key};
 use crate::search::rank::{Ranking, keep_best};
-use crate::sim::{Sim, step_timer_frame};
+use crate::sim::{Sim, sit_through_transition, step_timer_frame};
 
 // fewest states handed to a thread at once
 const MIN_RUN: usize = 16;
@@ -31,6 +31,26 @@ pub struct Limits {
 pub struct Report {
     // the fastest inputs found that reach the goal
     pub inputs: Option<Vec<Input>>,
+    // how many states were alive after each frame
+    pub states_per_frame: Vec<usize>,
+}
+
+// a way to the goal, and how she arrives there
+#[derive(Debug, Clone)]
+pub struct Exit {
+    // the inputs from the search's start to the frame she gets out or finishes
+    pub inputs: Vec<Input>,
+    // frames of room transition after that, with nothing pressed. none at the finish
+    pub transition_frames: usize,
+    // her state once she can move again in the room she went to, or as she finished
+    pub arrival: Sim,
+}
+
+// every way to the goal a search found, and how much work it did
+#[derive(Debug, Clone, Default)]
+pub struct Exits {
+    // the earliest first. two that leave her in the same bucket count as one
+    pub exits: Vec<Exit>,
     // how many states were alive after each frame
     pub states_per_frame: Vec<usize>,
 }
@@ -80,8 +100,8 @@ struct Candidate {
 #[derive(Default)]
 pub(crate) struct Expanded {
     candidates: Vec<Candidate>,
-    // the first step that reached the goal
-    reached_goal: Option<Link>,
+    // each step that reached the goal, and her state after it
+    reached_goal: Vec<(Sim, Link)>,
 }
 
 impl Expanded {
@@ -91,7 +111,7 @@ impl Expanded {
     }
 }
 
-// steps each state by each input worth trying, in order, stopping if one reaches the goal
+// steps each state by each input worth trying, in order
 fn expand(
     chapter: &Chapter,
     all_inputs: bool,
@@ -121,8 +141,8 @@ fn expand(
 
             let reached = reached(&after);
             if reached.is_some() && reached == stop_at {
-                expanded.reached_goal = Some(link);
-                return expanded;
+                expanded.reached_goal.push((after, link));
+                continue;
             }
 
             // dead, or out by a way that is not the goal
@@ -170,6 +190,8 @@ pub(crate) struct Frontier {
     limits: Limits,
     ranking: Box<dyn Ranking>,
     seen: KeySet,
+    // the buckets she has arrived at the goal in
+    arrived: KeySet,
     links: Vec<Link>,
     // each state alive, with the link that reached it
     alive: Vec<(Sim, Option<usize>)>,
@@ -181,6 +203,7 @@ impl Frontier {
             limits,
             ranking: Box::new(DistanceMap::new(chapter, start.room, goal)),
             seen: KeySet::from_iter([key(chapter, start)]),
+            arrived: KeySet::default(),
             links: Vec::new(),
             alive: vec![(start.clone(), None)],
         }
@@ -194,21 +217,32 @@ impl Frontier {
         !self.alive.is_empty()
     }
 
-    // one frame of the search. gives the route of the first state to reach stop_at, and
-    // leaves the states alive as they were if there is one
-    pub(crate) fn advance(
-        &mut self,
-        chapter: &Chapter,
-        stop_at: Option<Goal>,
-    ) -> Option<Vec<Input>> {
-        let runs = self.expand(chapter, stop_at);
-        if let Some(link) = runs.iter().find_map(|run| run.reached_goal) {
-            return Some(route_to(&self.links, link));
-        }
-
+    // one frame of a search that is not going anywhere, only spreading out
+    pub(crate) fn advance(&mut self, chapter: &Chapter) {
+        let runs = self.expand(chapter, None);
         let merged = self.merge(runs);
         self.carry(merged);
-        None
+    }
+
+    // takes the steps that reached the goal out of these, and gives one way out for each
+    // bucket she arrives in that no way out before it did
+    pub(crate) fn exits(&mut self, chapter: &Chapter, runs: &mut [Expanded]) -> Vec<Exit> {
+        let mut exits = Vec::new();
+
+        for run in runs {
+            for (mut arrival, link) in std::mem::take(&mut run.reached_goal) {
+                let transition_frames = sit_through_transition(&mut arrival, chapter);
+                if self.arrived.insert(key(chapter, &arrival)) {
+                    exits.push(Exit {
+                        inputs: route_to(&self.links, link),
+                        transition_frames,
+                        arrival,
+                    });
+                }
+            }
+        }
+
+        exits
     }
 
     // steps every state alive by every input worth trying. each thread steps a run of states,
@@ -264,27 +298,51 @@ impl Frontier {
     }
 }
 
-// finds the fastest inputs it can from this state to the goal. frames are the chapter timer's,
-// so the freeze at the start of a dash costs nothing
-pub fn bucket_search(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits) -> Report {
+// finds the ways it can from this state to the goal, and goes on for `slack` frames after the
+// first to find slower ones that leave her somewhere else. frames are the chapter timer's, so
+// the freeze at the start of a dash costs nothing
+pub fn search_exits(
+    chapter: &Chapter,
+    start: &Sim,
+    goal: Goal,
+    limits: Limits,
+    slack: usize,
+) -> Exits {
     let mut frontier = Frontier::new(chapter, start, goal, limits);
-    let mut states_per_frame = Vec::new();
+    let mut found = Exits::default();
+    let mut slack_left = slack;
 
     for _ in 0..limits.max_frames {
-        let found = frontier.advance(chapter, Some(goal));
-        states_per_frame.push(frontier.alive.len());
+        let mut runs = frontier.expand(chapter, Some(goal));
+        found.exits.extend(frontier.exits(chapter, &mut runs));
 
-        if found.is_some() || !frontier.can_go_on() {
-            return Report {
-                inputs: found,
-                states_per_frame,
-            };
+        let last_frame = !found.exits.is_empty() && slack_left == 0;
+        if !found.exits.is_empty() {
+            slack_left = slack_left.saturating_sub(1);
+        }
+
+        // nothing is carried on from the frame the search stops at
+        if !last_frame {
+            let merged = frontier.merge(runs);
+            frontier.carry(merged);
+        }
+        found.states_per_frame.push(frontier.alive.len());
+
+        if last_frame || !frontier.can_go_on() {
+            break;
         }
     }
 
+    found
+}
+
+// finds the fastest inputs it can from this state to the goal
+pub fn bucket_search(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits) -> Report {
+    let found = search_exits(chapter, start, goal, limits, 0);
+
     Report {
-        inputs: None,
-        states_per_frame,
+        inputs: found.exits.into_iter().next().map(|exit| exit.inputs),
+        states_per_frame: found.states_per_frame,
     }
 }
 
@@ -481,7 +539,7 @@ mod tests {
         let mut frontier = Frontier::new(&chapter, &start, Goal::Finish, limits);
 
         for frame in 1..=limits.max_frames {
-            frontier.advance(&chapter, None);
+            frontier.advance(&chapter);
 
             let mut prints: Vec<u64> = frontier
                 .alive

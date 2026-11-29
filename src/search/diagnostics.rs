@@ -120,7 +120,7 @@ pub fn check_input_rules(
             checked += 1;
         }
 
-        frontier.advance(chapter, None);
+        frontier.advance(chapter);
         if !frontier.can_go_on() {
             break;
         }

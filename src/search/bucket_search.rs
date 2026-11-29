@@ -126,11 +126,13 @@ impl Expanded {
     }
 }
 
-// steps each state by each input worth trying, in order
+// steps each state by each input worth trying, in order. a step into a bucket in `known` is
+// dropped, unless the state was in that bucket already
 fn expand(
     chapter: &Chapter,
     all_inputs: bool,
     stop_at: Option<Goal>,
+    known: Option<&KeySet>,
     lists: &mut InputLists,
     states: &[(Sim, Option<usize>)],
 ) -> Expanded {
@@ -165,8 +167,13 @@ fn expand(
                 continue;
             }
 
-            // only the first input from a state to reach a bucket can be kept
             let key = key(chapter, &after);
+            let stays = key == came_from;
+            if !stays && known.is_some_and(|known| known.contains(&key)) {
+                continue;
+            }
+
+            // only the first input from a state to reach a bucket can be kept
             if expanded.candidates[siblings..]
                 .iter()
                 .any(|sibling| sibling.key == key)
@@ -178,7 +185,7 @@ fn expand(
                 sim: after,
                 link,
                 key,
-                stays: key == came_from,
+                stays,
             });
         }
     }
@@ -260,16 +267,32 @@ impl Frontier {
         exits
     }
 
-    // steps every state alive by every input worth trying. each thread steps a run of states,
-    // and the runs come back in order, so the result is the same however many threads there are
+    // steps every state alive by every input worth trying. steps into a bucket reached on an
+    // earlier frame are dropped as they are made, since merging would drop them anyway
     pub(crate) fn expand(&self, chapter: &Chapter, stop_at: Option<Goal>) -> Vec<Expanded> {
+        self.step_all(chapter, stop_at, Some(&self.seen))
+    }
+
+    // the same, keeping the steps into buckets reached before, for watching where they go
+    pub(crate) fn expand_keeping_twins(&self, chapter: &Chapter) -> Vec<Expanded> {
+        self.step_all(chapter, None, None)
+    }
+
+    // each thread steps a run of states, and the runs come back in order, so the result is
+    // the same however many threads there are
+    fn step_all(
+        &self,
+        chapter: &Chapter,
+        stop_at: Option<Goal>,
+        known: Option<&KeySet>,
+    ) -> Vec<Expanded> {
         let all_inputs = self.limits.all_inputs;
         let run = (self.alive.len() / (rayon::current_num_threads() * 4)).max(MIN_RUN);
 
         self.alive
             .par_chunks(run)
             .map_init(InputLists::new, |lists, states| {
-                expand(chapter, all_inputs, stop_at, lists, states)
+                expand(chapter, all_inputs, stop_at, known, lists, states)
             })
             .collect()
     }

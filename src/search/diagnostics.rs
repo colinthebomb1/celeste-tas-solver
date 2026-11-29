@@ -55,7 +55,7 @@ pub fn trace_route(
 
         // the search's frame, a part at a time, to see where her bucket goes
         let her = key(chapter, &on_route);
-        let runs = frontier.expand(chapter, None);
+        let runs = frontier.expand_keeping_twins(chapter);
         let reached = runs.iter().any(|run| run.reaches(her));
         let merged = frontier.merge(runs);
         let merged_in = merged.has(her);

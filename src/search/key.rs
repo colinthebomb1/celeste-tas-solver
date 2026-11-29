@@ -37,6 +37,9 @@ pub(crate) struct Bucket {
     wallboost_frames_left: i32,
     // how many climb jumps her stamina still pays for
     climb_jumps_left: i32,
+    // the sideways speed she had before a dash, which the dash keeps if it is the faster.
+    // zero unless a dash is about to pick its direction, as it is not read after that
+    speed_before_dash: i32,
 }
 
 fn frames(seconds: f32) -> i32 {
@@ -54,6 +57,7 @@ pub(crate) fn bucket(chapter: &Chapter, sim: &Sim) -> Bucket {
     let wall = player.wall;
     let retaining = wall.retention_timer > 0.0;
     let can_wallboost = wall.boost_timer > 0.0;
+    let dash_starting = player.state == State::DashStart;
 
     Bucket {
         room: sim.room,
@@ -86,6 +90,11 @@ pub(crate) fn bucket(chapter: &Chapter, sim: &Sim) -> Bucket {
             0
         },
         climb_jumps_left: (player.stamina / CLIMB_JUMP_COST).floor() as i32,
+        speed_before_dash: if dash_starting {
+            (player.dash.speed_before.x / SPEED_BUCKET).floor() as i32
+        } else {
+            0
+        },
     }
 }
 
@@ -207,6 +216,51 @@ mod tests {
 
         sim.player.wall.boost_timer = 0.2;
         assert_ne!(bucket(&chapter, &sim), plain);
+    }
+
+    #[test]
+    fn the_speed_before_a_dash_only_counts_while_the_dash_is_starting() {
+        let chapter = row_of_rooms();
+        let mut sim = Sim::new(&chapter, 0, at(40, 176));
+        let plain = bucket(&chapter, &sim);
+
+        // left over from an old dash, and never read again
+        sim.player.dash.speed_before.x = 200.0;
+        assert_eq!(bucket(&chapter, &sim), plain);
+
+        // a dash that is about to start keeps this speed if it is faster than the dash
+        sim.player.state = State::DashStart;
+        let starting_at_200 = bucket(&chapter, &sim);
+        sim.player.dash.speed_before.x = 250.0;
+        assert_ne!(bucket(&chapter, &sim), starting_at_200);
+
+        // inside one speed bucket it is the same
+        sim.player.dash.speed_before.x = 251.0;
+        let starting_at_251 = bucket(&chapter, &sim);
+        sim.player.dash.speed_before.x = 253.0;
+        assert_eq!(bucket(&chapter, &sim), starting_at_251);
+    }
+
+    #[test]
+    fn two_dashes_frozen_in_one_place_are_told_apart_by_the_speed_they_had() {
+        // she presses dash while running at two different speeds. during the freeze her speed
+        // reads as nothing either way
+        let chapter = row_of_rooms();
+        let dash = Input {
+            dash: true,
+            ..RIGHT
+        };
+        let dashing_from = |speed: f32| {
+            let mut sim = Sim::new(&chapter, 0, at(40, 176));
+            sim.player.speed.x = speed;
+            crate::sim::step_timer_frame(&mut sim, &chapter, dash);
+            sim
+        };
+
+        let (slow, fast) = (dashing_from(250.0), dashing_from(300.0));
+        assert_eq!(slow.player.state, State::DashStart);
+        assert_eq!(slow.player.speed, fast.player.speed);
+        assert_ne!(bucket(&chapter, &slow), bucket(&chapter, &fast));
     }
 
     #[test]

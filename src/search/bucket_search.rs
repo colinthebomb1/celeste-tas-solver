@@ -314,12 +314,12 @@ impl Frontier {
         merged
     }
 
-    // makes the best of these the states alive, as many as the beam holds
+    // makes the best of these the states alive, as many as the beam holds, best first. states
+    // that rank the same go in the order of their buckets' keys, which is no order at all
     pub(crate) fn carry(&mut self, merged: Merged) {
         let mut next = merged.states;
-        if let Some(most) = self.limits.beam {
-            keep_best(&mut next, most, self.ranking.as_ref());
-        }
+        let most = self.limits.beam.unwrap_or(usize::MAX);
+        keep_best(&mut next, &merged.keys, most, self.ranking.as_ref());
 
         // only the states kept get a link
         self.alive.clear();

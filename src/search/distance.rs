@@ -6,7 +6,7 @@ use crate::level::transition::check_room_edges;
 use crate::player::Player;
 use crate::player::collision::touches_finish;
 use crate::player::constants::{CROUCH_HITBOX_HEIGHT, HITBOX_WIDTH};
-use crate::search::bucket_search::Goal;
+use crate::search::Goal;
 
 // how far past the room's edges the map reaches, so it covers where she leaves from
 const MARGIN: i32 = 32;

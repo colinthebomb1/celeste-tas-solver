@@ -4,8 +4,7 @@ use crate::geom::{IVec2, Vec2};
 use crate::level::map::{Element, find_celeste_dir, load_chapter, load_map};
 use crate::level::room::Chapter;
 use crate::player::{Input, Player, State};
-use crate::search::bucket_search::Goal;
-use crate::search::{Outcome, play};
+use crate::search::{Goal, Outcome, play};
 use crate::sim::{Sim, step_chapter};
 use crate::trace::parse_trace;
 

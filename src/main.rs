@@ -4,8 +4,9 @@ use std::time::Instant;
 use celeste_tas_solver::level::room::Chapter;
 use celeste_tas_solver::player::Input;
 use celeste_tas_solver::reference::{Visit, chapter_1a, follow_trace, visits_1a};
-use celeste_tas_solver::search::bucket_search::{Fate, Goal, Limits, bucket_search, trace_route};
-use celeste_tas_solver::search::{Outcome, play};
+use celeste_tas_solver::search::bucket_search::{Limits, bucket_search};
+use celeste_tas_solver::search::diagnostics::{Fate, trace_route};
+use celeste_tas_solver::search::{Goal, Outcome, play};
 use celeste_tas_solver::sim::timer_frames;
 
 const USAGE: &str =
@@ -89,10 +90,7 @@ struct Score {
 fn limits(options: &Options, tas_frames: usize) -> Limits {
     Limits {
         max_frames: tas_frames + FRAMES_PAST_THE_TAS,
-        max_states: usize::MAX,
-        cut: None,
-        max_late: None,
-        nearest: Some(options.beam),
+        beam: Some(options.beam),
         all_inputs: false,
     }
 }
@@ -169,10 +167,10 @@ fn scoreboard(options: &Options) {
         "a beam of {} states, giving up {FRAMES_PAST_THE_TAS} frames after the TAS",
         options.beam
     );
-    // frames are the chapter timer's. the last five columns count the TAS's frames by what the
-    // search did with her: kept, reached sooner, dropped as late, dropped as too far, never reached
+    // frames are the chapter timer's. the last four columns count the TAS's frames by what the
+    // search did with her: kept, reached sooner, dropped as too far, never reached
     println!(
-        "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7}  {:>5} {:>6} {:>5} {:>5} {:>5}",
+        "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7}  {:>5} {:>6} {:>5} {:>5}",
         "room",
         "to",
         "tas",
@@ -183,7 +181,6 @@ fn scoreboard(options: &Options) {
         "seconds",
         "kept",
         "sooner",
-        "late",
         "far",
         "lost"
     );
@@ -201,7 +198,7 @@ fn scoreboard(options: &Options) {
         };
 
         println!(
-            "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7.1}  {:>5} {:>6} {:>5} {:>5} {:>5}",
+            "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7.1}  {:>5} {:>6} {:>5} {:>5}",
             chapter.rooms[visit.room].name,
             goal_name(&chapter, visit.goal),
             score.tas_frames,
@@ -212,7 +209,6 @@ fn scoreboard(options: &Options) {
             score.seconds,
             count(Fate::Kept),
             count(Fate::ReachedSooner),
-            count(Fate::Late),
             count(Fate::TooFar),
             count(Fate::NotReached)
         );

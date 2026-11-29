@@ -1,6 +1,14 @@
 pub mod bucket_search;
+pub mod diagnostics;
 pub mod distance;
+#[cfg(test)]
+mod fixtures;
+mod goal;
 mod inputs;
+mod key;
+pub mod rank;
+
+pub use goal::Goal;
 
 use crate::level::room::Chapter;
 use crate::player::Input;

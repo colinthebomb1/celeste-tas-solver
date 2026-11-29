@@ -1,10 +1,9 @@
 use celeste_tas_solver::level::room::Chapter;
 use celeste_tas_solver::player::{Input, Player};
-use celeste_tas_solver::search::bucket_search::{
-    Fate, Goal, Limits, bucket_search, check_input_rules, trace_route,
-};
+use celeste_tas_solver::search::bucket_search::{Limits, bucket_search};
+use celeste_tas_solver::search::diagnostics::{Fate, check_input_rules, trace_route};
 use celeste_tas_solver::search::distance::DistanceMap;
-use celeste_tas_solver::search::{Outcome, improve, play};
+use celeste_tas_solver::search::{Goal, Outcome, improve, play};
 use celeste_tas_solver::sim::{Sim, step_chapter, timer_frames};
 use celeste_tas_solver::tas::{inputs_from_tas, tas_lines};
 
@@ -158,27 +157,23 @@ fn improve_repairs_the_tas_after_one_of_its_frames_is_blanked() {
 }
 
 // the limits the searches below use. each can be set from the environment to try others:
-// NEAREST=200000 MAX_LATE=4 ALL_INPUTS=1
+// BEAM=200000 ALL_INPUTS=1
 fn search_limits() -> Limits {
     let setting = |name: &str| std::env::var(name).ok();
     let number = |name: &str| setting(name).and_then(|value| value.parse().ok());
 
     Limits {
         max_frames: 400,
-        max_states: usize::MAX,
-        cut: None,
-        max_late: number("MAX_LATE"),
-        nearest: Some(number("NEAREST").unwrap_or(50_000)),
+        beam: Some(number("BEAM").unwrap_or(50_000)),
         all_inputs: setting("ALL_INPUTS").is_some(),
     }
 }
 
-// = kept, + the search was there sooner, L late, F too far, X not reached
+// = kept, + the search was there sooner, F too far, X not reached
 fn fate_letter(fate: Fate) -> char {
     match fate {
         Fate::Kept => '=',
         Fate::ReachedSooner => '+',
-        Fate::Late => 'L',
         Fate::TooFar => 'F',
         Fate::NotReached => 'X',
     }
@@ -375,10 +370,9 @@ fn the_tas_through_a_room() {
     let letters: String = fates.iter().copied().map(fate_letter).collect();
     eprintln!("{name}: {letters}");
     eprintln!(
-        "{name}: kept {}, sooner {}, late {}, too far {}, not reached {}",
+        "{name}: kept {}, sooner {}, too far {}, not reached {}",
         count(Fate::Kept),
         count(Fate::ReachedSooner),
-        count(Fate::Late),
         count(Fate::TooFar),
         count(Fate::NotReached)
     );

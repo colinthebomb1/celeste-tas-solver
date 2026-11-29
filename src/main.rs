@@ -27,7 +27,7 @@ plays the inputs in a trace the game exported from the start of 1A, and says whe
 first disagrees with the game";
 
 // most states carried from one frame to the next, unless --beam says otherwise
-const BEAM: usize = 50_000;
+const BEAM: usize = 200_000;
 // rooms searched when none are named and --all isn't given. every room takes a long while
 const FIRST_ROOMS: usize = 5;
 // a search gives up this many frames after the TAS would have been out

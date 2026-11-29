@@ -164,7 +164,7 @@ fn search_limits() -> Limits {
 
     Limits {
         max_frames: 400,
-        beam: Some(number("BEAM").unwrap_or(50_000)),
+        beam: Some(number("BEAM").unwrap_or(200_000)),
         all_inputs: setting("ALL_INPUTS").is_some(),
     }
 }

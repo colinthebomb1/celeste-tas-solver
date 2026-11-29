@@ -5,7 +5,7 @@ use celeste_tas_solver::level::room::Chapter;
 use celeste_tas_solver::player::Input;
 use celeste_tas_solver::reference::{Visit, chapter_1a, follow_trace, visits_1a};
 use celeste_tas_solver::search::bucket_search::{Limits, Timings, bucket_search};
-use celeste_tas_solver::search::diagnostics::{Fate, trace_route};
+use celeste_tas_solver::search::diagnostics::{Fate, follow_route, trace_route};
 use celeste_tas_solver::search::{Goal, Outcome, play};
 use celeste_tas_solver::sim::timer_frames;
 
@@ -15,6 +15,11 @@ const USAGE: &str =
 searches each room of 1A the community TAS goes through, entered the way the TAS enters it,
 and sets the route found beside the TAS's. only the first few rooms are searched, unless --all
 asks for every room or the rooms wanted are named
+
+usage: celeste-tas-solver losses [--beam STATES] ROOM...
+
+follows the TAS through each room named and, for every frame the search does not keep her on,
+says why: how the state the search had in her place differed from hers, and how she ranked
 
 usage: celeste-tas-solver desync TRACE
 
@@ -40,8 +45,9 @@ struct Options {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("scoreboard") => {}
+    let command = args.next();
+    match command.as_deref() {
+        Some("scoreboard") | Some("losses") => {}
         Some("desync") => match args.next() {
             Some(trace) => return desync(&trace),
             None => give_up(USAGE),
@@ -67,7 +73,10 @@ fn main() {
         }
     }
 
-    scoreboard(&options);
+    match command.as_deref() {
+        Some("losses") => losses(&options),
+        _ => scoreboard(&options),
+    }
 }
 
 fn give_up(why: &str) -> ! {
@@ -265,5 +274,110 @@ fn desync(trace: &str) {
             println!("simulator: {}", desync.simulator);
             println!("game:      {}", desync.game);
         }
+    }
+}
+
+// follows the TAS through the rooms named and says why the search loses her where it does
+fn losses(options: &Options) {
+    let Some(chapter) = chapter_1a() else {
+        give_up("Celeste install could not be found, try setting CELESTE_DIR");
+    };
+    let visits: Vec<Visit> = visits_1a(&chapter)
+        .into_iter()
+        .filter(|visit| options.rooms.contains(&chapter.rooms[visit.room].name))
+        .collect();
+    if visits.is_empty() {
+        give_up("name the rooms to follow the TAS through");
+    }
+
+    for visit in &visits {
+        let tas_frames = timer_frames(&chapter, &visit.entry, &visit.inputs);
+        let limits = limits(options, tas_frames);
+        let traced = follow_route(&chapter, &visit.entry, &visit.inputs, visit.goal, limits);
+        println!(
+            "{}, {} frames of the TAS, a beam of {}",
+            chapter.rooms[visit.room].name,
+            traced.len(),
+            options.beam
+        );
+
+        // how often each field differed on the frames she was not reached
+        let mut tally: Vec<(&str, usize)> = Vec::new();
+        for (frame, step) in (1..).zip(&traced) {
+            if step.fate == Fate::Kept {
+                continue;
+            }
+
+            let what = match step.fate {
+                Fate::NotReached => "not reached",
+                Fate::ReachedSooner => "reached sooner",
+                Fate::TooFar => "dropped as too far",
+                Fate::Kept => "kept",
+            };
+            let cut = step
+                .worst_carried
+                .map_or("nothing".to_string(), |rank| rank.to_string());
+            let from_stand_in = match (step.her_input_reaches, step.a_tried_input_reaches) {
+                (true, true) => "her input leads to her bucket",
+                (true, false) => {
+                    "her input leads to her bucket, but the search tries none that does"
+                }
+                (false, true) => {
+                    "her input misses her bucket, though another the search tries leads there"
+                }
+                (false, false) => "no input leads to her bucket",
+            };
+            println!(
+                "  frame {frame}: {what}. she ranks {}, the worst carried {cut}. from the state in her place, {from_stand_in}",
+                step.rank
+            );
+
+            if step.stand_in_differed.is_empty() {
+                println!("      the state in her place was hers exactly");
+            }
+            for difference in &step.stand_in_differed {
+                println!(
+                    "      {:<22} hers {:<14} theirs {}",
+                    difference.field, difference.hers, difference.theirs
+                );
+                if step.fate == Fate::NotReached {
+                    match tally
+                        .iter_mut()
+                        .find(|(field, _)| *field == difference.field)
+                    {
+                        Some((_, count)) => *count += 1,
+                        None => tally.push((difference.field, 1)),
+                    }
+                }
+            }
+        }
+
+        let count = |fate: Fate| traced.iter().filter(|step| step.fate == fate).count();
+        let as_a_twin = traced
+            .iter()
+            .filter(|step| !step.stand_in_differed.is_empty())
+            .count();
+        println!(
+            "  kept {}, reached sooner {}, too far {}, not reached {}. a twin stood in for her on {} frames",
+            count(Fate::Kept),
+            count(Fate::ReachedSooner),
+            count(Fate::TooFar),
+            count(Fate::NotReached),
+            as_a_twin
+        );
+
+        tally.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        let fields: Vec<String> = tally
+            .iter()
+            .map(|(field, count)| format!("{field} {count}"))
+            .collect();
+        println!(
+            "  on the frames she was not reached, her stand-in differed in: {}",
+            if fields.is_empty() {
+                "nothing".to_string()
+            } else {
+                fields.join(", ")
+            }
+        );
     }
 }

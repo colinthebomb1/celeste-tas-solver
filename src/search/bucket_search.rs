@@ -273,6 +273,15 @@ impl Frontier {
         !self.alive.is_empty()
     }
 
+    pub(crate) fn rank(&self, sim: &Sim) -> u32 {
+        self.ranking.rank(sim)
+    }
+
+    // the rank of the worst state alive. they are kept best first
+    pub(crate) fn worst_rank(&self) -> Option<u32> {
+        self.alive.last().map(|(sim, _)| self.rank(sim))
+    }
+
     // one frame of a search that is not going anywhere, only spreading out
     pub(crate) fn advance(&mut self, chapter: &Chapter) {
         let runs = self.expand(chapter, None);

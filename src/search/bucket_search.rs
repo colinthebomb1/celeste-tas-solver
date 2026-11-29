@@ -46,6 +46,8 @@ pub struct Report {
     pub inputs: Option<Vec<Input>>,
     // how many states were alive after each frame
     pub states_per_frame: Vec<usize>,
+    // how many different buckets the search reached
+    pub buckets: usize,
     pub timings: Timings,
 }
 
@@ -67,6 +69,8 @@ pub struct Exits {
     pub exits: Vec<Exit>,
     // how many states were alive after each frame
     pub states_per_frame: Vec<usize>,
+    // how many different buckets the search reached
+    pub buckets: usize,
     pub timings: Timings,
 }
 
@@ -457,6 +461,7 @@ pub fn search_exits(
         }
     }
 
+    found.buckets = frontier.seen.len();
     found
 }
 
@@ -467,6 +472,7 @@ pub fn bucket_search(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits)
     Report {
         inputs: found.exits.into_iter().next().map(|exit| exit.inputs),
         states_per_frame: found.states_per_frame,
+        buckets: found.buckets,
         timings: found.timings,
     }
 }
@@ -650,6 +656,17 @@ mod tests {
         assert_eq!(alone.len(), 25);
         assert_eq!(on_threads(2), alone);
         assert_eq!(on_threads(7), alone);
+    }
+
+    #[test]
+    fn a_search_says_how_many_buckets_it_reached() {
+        let chapter = row_of_rooms();
+        let start = Sim::new(&chapter, 0, at(40, 176));
+        let report = bucket_search(&chapter, &start, Goal::Room(1), LIMITS);
+
+        // every state alive is in a bucket of its own, and she has left others behind her
+        let most_alive = report.states_per_frame.iter().max().copied().unwrap_or(0);
+        assert!(report.buckets > most_alive);
     }
 
     #[test]

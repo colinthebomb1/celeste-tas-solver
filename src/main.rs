@@ -91,6 +91,8 @@ struct Score {
     found_frames: Option<usize>,
     most_states: usize,
     all_states: usize,
+    // how many different buckets the search reached
+    buckets: usize,
     seconds: f64,
     // where the search's time went
     timings: Timings,
@@ -143,6 +145,7 @@ fn score(chapter: &Chapter, visit: &Visit, options: &Options) -> Score {
         found_frames,
         most_states: report.states_per_frame.iter().max().copied().unwrap_or(0),
         all_states: report.states_per_frame.iter().sum(),
+        buckets: report.buckets,
         seconds,
         timings: report.timings,
         fates,
@@ -180,12 +183,13 @@ fn scoreboard(options: &Options) {
         options.beam,
         rayon::current_num_threads()
     );
-    // frames are the chapter timer's. step, merge and keep are the seconds spent stepping
+    // frames are the chapter timer's. buckets is how many different buckets the search
+    // reached, which grows when the key tells more states apart. step, merge and keep are the seconds spent stepping
     // states on every thread, then merging twins and keeping the best on one. the last four
     // columns count the TAS's frames by what the search did with her: kept, reached sooner,
     // dropped as too far, never reached
     println!(
-        "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7} {:>6} {:>6} {:>6}  {:>5} {:>6} {:>5} {:>5}",
+        "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>10} {:>7} {:>6} {:>6} {:>6}  {:>5} {:>6} {:>5} {:>5}",
         "room",
         "to",
         "tas",
@@ -193,6 +197,7 @@ fn scoreboard(options: &Options) {
         "diff",
         "most",
         "states",
+        "buckets",
         "seconds",
         "step",
         "merge",
@@ -216,7 +221,7 @@ fn scoreboard(options: &Options) {
         };
 
         println!(
-            "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7.1} {:>6.1} {:>6.1} {:>6.1}  {:>5} {:>6} {:>5} {:>5}",
+            "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>10} {:>7.1} {:>6.1} {:>6.1} {:>6.1}  {:>5} {:>6} {:>5} {:>5}",
             chapter.rooms[visit.room].name,
             goal_name(&chapter, visit.goal),
             score.tas_frames,
@@ -224,6 +229,7 @@ fn scoreboard(options: &Options) {
             diff,
             score.most_states,
             score.all_states,
+            score.buckets,
             score.seconds,
             score.timings.stepping.as_secs_f64(),
             score.timings.merging.as_secs_f64(),

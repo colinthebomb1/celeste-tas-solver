@@ -157,6 +157,11 @@ impl KeyParts {
         self.parts[part_of(key)].insert(key)
     }
 
+    // how many keys are in the set
+    pub(crate) fn len(&self) -> usize {
+        self.parts.iter().map(|part| part.len()).sum()
+    }
+
     // the set for each part, in order, to add to
     pub(crate) fn parts_mut(&mut self) -> &mut [KeySet] {
         &mut self.parts
@@ -330,10 +335,12 @@ mod tests {
         let (low, high) = (7, Key::MAX - 7);
 
         assert!(!keys.contains(low));
+        assert_eq!(keys.len(), 0);
         assert!(keys.insert(low));
         assert!(!keys.insert(low));
         assert!(keys.contains(low));
         assert!(!keys.contains(high));
+        assert_eq!(keys.len(), 1);
 
         // a key is kept in the set of its own part
         assert!(keys.insert(high));

@@ -2,6 +2,8 @@
 // stepped by every input worth trying, twins are merged, and if there are still too many the
 // best are kept. key.rs says which states are twins and rank.rs which are best
 
+use std::time::{Duration, Instant};
+
 use rayon::prelude::*;
 
 use crate::level::room::Chapter;
@@ -26,6 +28,17 @@ pub struct Limits {
     pub all_inputs: bool,
 }
 
+// how long a search spent in each part of its frames
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timings {
+    // stepping every state alive by every input, on every thread
+    pub stepping: Duration,
+    // merging twins, on one thread
+    pub merging: Duration,
+    // keeping the best of what is left, on one thread
+    pub keeping: Duration,
+}
+
 // what a search found, and how much work it did
 #[derive(Debug, Clone)]
 pub struct Report {
@@ -33,6 +46,7 @@ pub struct Report {
     pub inputs: Option<Vec<Input>>,
     // how many states were alive after each frame
     pub states_per_frame: Vec<usize>,
+    pub timings: Timings,
 }
 
 // a way to the goal, and how she arrives there
@@ -53,6 +67,7 @@ pub struct Exits {
     pub exits: Vec<Exit>,
     // how many states were alive after each frame
     pub states_per_frame: Vec<usize>,
+    pub timings: Timings,
 }
 
 // how a state was reached: the link of the state before it, and the input pressed
@@ -313,7 +328,9 @@ pub fn search_exits(
     let mut slack_left = slack;
 
     for _ in 0..limits.max_frames {
+        let began = Instant::now();
         let mut runs = frontier.expand(chapter, Some(goal));
+        found.timings.stepping += began.elapsed();
         found.exits.extend(frontier.exits(chapter, &mut runs));
 
         let last_frame = !found.exits.is_empty() && slack_left == 0;
@@ -323,8 +340,13 @@ pub fn search_exits(
 
         // nothing is carried on from the frame the search stops at
         if !last_frame {
+            let began = Instant::now();
             let merged = frontier.merge(runs);
+            found.timings.merging += began.elapsed();
+
+            let began = Instant::now();
             frontier.carry(merged);
+            found.timings.keeping += began.elapsed();
         }
         found.states_per_frame.push(frontier.alive.len());
 
@@ -343,6 +365,7 @@ pub fn bucket_search(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits)
     Report {
         inputs: found.exits.into_iter().next().map(|exit| exit.inputs),
         states_per_frame: found.states_per_frame,
+        timings: found.timings,
     }
 }
 

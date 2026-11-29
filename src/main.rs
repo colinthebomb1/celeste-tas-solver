@@ -4,7 +4,7 @@ use std::time::Instant;
 use celeste_tas_solver::level::room::Chapter;
 use celeste_tas_solver::player::Input;
 use celeste_tas_solver::reference::{Visit, chapter_1a, follow_trace, visits_1a};
-use celeste_tas_solver::search::bucket_search::{Limits, bucket_search};
+use celeste_tas_solver::search::bucket_search::{Limits, Timings, bucket_search};
 use celeste_tas_solver::search::diagnostics::{Fate, trace_route};
 use celeste_tas_solver::search::{Goal, Outcome, play};
 use celeste_tas_solver::sim::timer_frames;
@@ -83,6 +83,8 @@ struct Score {
     most_states: usize,
     all_states: usize,
     seconds: f64,
+    // where the search's time went
+    timings: Timings,
     // what the search did with the TAS on each of its frames
     fates: Vec<Fate>,
 }
@@ -133,6 +135,7 @@ fn score(chapter: &Chapter, visit: &Visit, options: &Options) -> Score {
         most_states: report.states_per_frame.iter().max().copied().unwrap_or(0),
         all_states: report.states_per_frame.iter().sum(),
         seconds,
+        timings: report.timings,
         fates,
     }
 }
@@ -164,13 +167,16 @@ fn scoreboard(options: &Options) {
     }
 
     println!(
-        "a beam of {} states, giving up {FRAMES_PAST_THE_TAS} frames after the TAS",
-        options.beam
+        "a beam of {} states on {} threads, giving up {FRAMES_PAST_THE_TAS} frames after the TAS",
+        options.beam,
+        rayon::current_num_threads()
     );
-    // frames are the chapter timer's. the last four columns count the TAS's frames by what the
-    // search did with her: kept, reached sooner, dropped as too far, never reached
+    // frames are the chapter timer's. step, merge and keep are the seconds spent stepping
+    // states on every thread, then merging twins and keeping the best on one. the last four
+    // columns count the TAS's frames by what the search did with her: kept, reached sooner,
+    // dropped as too far, never reached
     println!(
-        "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7}  {:>5} {:>6} {:>5} {:>5}",
+        "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7} {:>6} {:>6} {:>6}  {:>5} {:>6} {:>5} {:>5}",
         "room",
         "to",
         "tas",
@@ -179,6 +185,9 @@ fn scoreboard(options: &Options) {
         "most",
         "states",
         "seconds",
+        "step",
+        "merge",
+        "keep",
         "kept",
         "sooner",
         "far",
@@ -198,7 +207,7 @@ fn scoreboard(options: &Options) {
         };
 
         println!(
-            "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7.1}  {:>5} {:>6} {:>5} {:>5}",
+            "{:<10} {:<10} {:>5} {:>5} {:>5} {:>8} {:>10} {:>7.1} {:>6.1} {:>6.1} {:>6.1}  {:>5} {:>6} {:>5} {:>5}",
             chapter.rooms[visit.room].name,
             goal_name(&chapter, visit.goal),
             score.tas_frames,
@@ -207,6 +216,9 @@ fn scoreboard(options: &Options) {
             score.most_states,
             score.all_states,
             score.seconds,
+            score.timings.stepping.as_secs_f64(),
+            score.timings.merging.as_secs_f64(),
+            score.timings.keeping.as_secs_f64(),
             count(Fate::Kept),
             count(Fate::ReachedSooner),
             count(Fate::TooFar),

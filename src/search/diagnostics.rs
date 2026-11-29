@@ -59,7 +59,7 @@ pub fn trace_route(
         let reached = runs.iter().any(|run| run.reaches(her));
         let merged = frontier.merge(runs);
         let merged_in = merged.has(her);
-        frontier.carry(merged);
+        frontier.carry(chapter, merged);
         let carried = frontier.alive().any(|sim| key(chapter, sim) == her);
 
         let fate = match (reached, merged_in, carried) {

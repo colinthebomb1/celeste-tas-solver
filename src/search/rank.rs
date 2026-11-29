@@ -3,7 +3,8 @@
 use crate::search::distance::DistanceMap;
 use crate::sim::Sim;
 
-pub trait Ranking {
+// every thread of a search reads the ranking at once
+pub trait Ranking: Sync {
     // how good a state is to keep. the states with the lowest ranks are kept
     fn rank(&self, sim: &Sim) -> u32;
 }
@@ -16,154 +17,98 @@ impl Ranking for DistanceMap {
     }
 }
 
-// keeps the best states, up to this many, and puts them best first. states that rank the same
-// go by their tie numbers, lowest first, which have to be different for every state.
+// picks the best of these, up to this many, and gives where each is in the list, best first.
+// each is a rank and then a tie number, lowest first, and no two may be the same.
 //
-// the order matters as much as which are kept: of the twins made on the next frame, the search
-// keeps the one that comes from the state nearest the front
-pub(crate) fn keep_best<T>(
-    states: &mut Vec<(Sim, T)>,
-    ties: &[u64],
-    most: usize,
-    ranking: &dyn Ranking,
-) {
-    // no two states have the same rank and tie number, so which are kept does not depend on
-    // how the selection goes about it
-    let places: Vec<(u32, u64)> = states
-        .iter()
-        .zip(ties)
-        .map(|((sim, _), &tie)| (ranking.rank(sim), tie))
-        .collect();
-    let first_dropped = (places.len() > most).then(|| {
-        let mut sorting = places.clone();
-        *sorting.select_nth_unstable(most).1
-    });
+// the order matters as much as which are picked: of the twins made on the next frame, the
+// search keeps the one that comes from the state nearest the front
+pub(crate) fn best_first(places: &[(u32, u64)], most: usize) -> Vec<usize> {
+    let mut best: Vec<usize> = (0..places.len()).collect();
 
-    // the states dropped are dropped where they lie, and only the ones kept are moved
-    let mut every_place = places.iter();
-    let mut kept_places = Vec::new();
-    states.retain(|_| {
-        let place = *every_place.next().expect("a place for every state");
-        let kept = first_dropped.is_none_or(|dropped| place < dropped);
-        if kept {
-            kept_places.push(place);
-        }
-        kept
-    });
+    // no two are the same, so which are picked does not depend on how the selection goes
+    // about it
+    if best.len() > most {
+        best.select_nth_unstable_by_key(most, |&index| places[index]);
+        best.truncate(most);
+    }
+    best.sort_unstable_by_key(|&index| places[index]);
 
-    let mut best_first: Vec<usize> = (0..states.len()).collect();
-    best_first.sort_unstable_by_key(|&index| kept_places[index]);
-    let mut kept: Vec<Option<(Sim, T)>> = states.drain(..).map(Some).collect();
-    states.extend(
-        best_first
-            .into_iter()
-            .map(|index| kept[index].take().expect("each state is moved once")),
-    );
+    best
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures::at;
-    use crate::level::room::Chapter;
     use crate::search::Goal;
     use crate::search::fixtures::row_of_rooms;
 
-    // states standing at each of these places on the floor, numbered in the order given
-    fn standing_at(chapter: &Chapter, places: &[i32]) -> Vec<(Sim, usize)> {
-        places
-            .iter()
-            .enumerate()
-            .map(|(number, &x)| (Sim::new(chapter, 0, at(x, 176)), number))
-            .collect()
-    }
-
-    fn xs(states: &[(Sim, usize)]) -> Vec<i32> {
-        states
-            .iter()
-            .map(|(sim, _)| sim.player.position.x)
-            .collect()
-    }
-
-    fn numbers(states: &[(Sim, usize)]) -> Vec<usize> {
-        states.iter().map(|(_, number)| *number).collect()
-    }
-
-    // the goal is the room to the right, so the further right the better
-    fn to_the_right(chapter: &Chapter) -> DistanceMap {
-        DistanceMap::new(chapter, 0, Goal::Room(1))
+    #[test]
+    fn the_best_are_the_ones_with_the_lowest_ranks() {
+        let places = [(20, 0), (70, 1), (40, 2), (60, 3)];
+        assert_eq!(best_first(&places, 2), [0, 2]);
     }
 
     #[test]
-    fn keeping_the_best_drops_the_ones_furthest_from_the_goal() {
-        let chapter = row_of_rooms();
-        let mut states = standing_at(&chapter, &[20, 70, 40, 60]);
-
-        keep_best(&mut states, &[0, 1, 2, 3], 2, &to_the_right(&chapter));
-        assert_eq!(xs(&states), [70, 60]);
+    fn they_come_best_first() {
+        let places = [(60, 0), (20, 1), (70, 2), (10, 3), (80, 4), (40, 5)];
+        assert_eq!(best_first(&places, 4), [3, 1, 5, 0]);
     }
 
     #[test]
-    fn the_states_kept_come_best_first() {
-        let chapter = row_of_rooms();
-        let mut states = standing_at(&chapter, &[60, 20, 70, 10, 80, 40]);
-
-        keep_best(&mut states, &[0, 1, 2, 3, 4, 5], 4, &to_the_right(&chapter));
-        assert_eq!(xs(&states), [80, 70, 60, 40]);
+    fn they_are_put_best_first_even_when_there_is_room_for_them_all() {
+        let places = [(20, 0), (70, 1), (40, 2)];
+        assert_eq!(best_first(&places, 10), [0, 2, 1]);
     }
 
     #[test]
-    fn states_are_put_best_first_even_when_there_is_room_for_them_all() {
-        let chapter = row_of_rooms();
-        let mut states = standing_at(&chapter, &[20, 70, 40]);
-
-        keep_best(&mut states, &[0, 1, 2], 10, &to_the_right(&chapter));
-        assert_eq!(xs(&states), [70, 40, 20]);
-    }
-
-    #[test]
-    fn states_that_rank_the_same_go_by_their_tie_numbers() {
-        let chapter = row_of_rooms();
-        // all in one place, so all the same rank
-        let mut states = standing_at(&chapter, &[40, 40, 40, 40, 40]);
-
-        keep_best(
-            &mut states,
-            &[50, 10, 40, 20, 30],
-            3,
-            &to_the_right(&chapter),
-        );
-        assert_eq!(numbers(&states), [1, 3, 4]);
+    fn the_same_rank_goes_by_the_tie_number() {
+        let places = [(5, 50), (5, 10), (5, 40), (5, 20), (5, 30)];
+        assert_eq!(best_first(&places, 3), [1, 3, 4]);
     }
 
     #[test]
     fn rank_comes_before_the_tie_number() {
-        let chapter = row_of_rooms();
-        let mut states = standing_at(&chapter, &[20, 70]);
-
-        keep_best(&mut states, &[1, 2], 1, &to_the_right(&chapter));
-        assert_eq!(xs(&states), [70]);
+        let places = [(9, 1), (3, 2)];
+        assert_eq!(best_first(&places, 1), [1]);
     }
 
     #[test]
-    fn the_order_the_states_came_in_does_not_change_what_is_kept() {
+    fn the_order_they_are_given_in_does_not_change_which_are_picked() {
+        let one_way = [(5, 4), (5, 2), (1, 9), (5, 7)];
+        let another = [(5, 7), (1, 9), (5, 2), (5, 4)];
+
+        let picked = |places: &[(u32, u64)]| -> Vec<(u32, u64)> {
+            best_first(places, 2)
+                .into_iter()
+                .map(|index| places[index])
+                .collect()
+        };
+        assert_eq!(picked(&one_way), [(1, 9), (5, 2)]);
+        assert_eq!(picked(&another), [(1, 9), (5, 2)]);
+    }
+
+    #[test]
+    fn none_of_nothing_is_nothing() {
+        assert_eq!(best_first(&[], 5), [] as [usize; 0]);
+        assert_eq!(best_first(&[(1, 1)], 0), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn nearer_the_goal_ranks_better() {
         let chapter = row_of_rooms();
-        let ranking = to_the_right(&chapter);
+        let distances = DistanceMap::new(&chapter, 0, Goal::Room(1));
 
-        let mut one_way = standing_at(&chapter, &[40, 40, 70, 40]);
-        keep_best(&mut one_way, &[4, 2, 9, 7], 2, &ranking);
-        let mut another = standing_at(&chapter, &[40, 70, 40, 40]);
-        keep_best(&mut another, &[7, 9, 2, 4], 2, &ranking);
-
-        // the one at 70, then the one with tie number 2, wherever they were in line
-        assert_eq!(numbers(&one_way), [2, 1]);
-        assert_eq!(numbers(&another), [1, 2]);
+        // the goal is the room to the right
+        let near = Sim::new(&chapter, 0, at(70, 176));
+        let far = Sim::new(&chapter, 0, at(8, 176));
+        assert!(distances.rank(&near) < distances.rank(&far));
     }
 
     #[test]
     fn a_place_with_no_way_to_the_goal_ranks_last() {
         let chapter = row_of_rooms();
-        let distances = to_the_right(&chapter);
+        let distances = DistanceMap::new(&chapter, 0, Goal::Room(1));
 
         // inside the floor
         let stuck = Sim::new(&chapter, 0, at(40, 184));

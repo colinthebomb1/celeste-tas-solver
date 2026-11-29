@@ -12,7 +12,7 @@ use crate::search::distance::DistanceMap;
 use crate::search::goal::{Goal, reached};
 use crate::search::inputs::InputLists;
 use crate::search::key::{Key, KeySet, key};
-use crate::search::rank::{Ranking, keep_best};
+use crate::search::rank::{Ranking, best_first};
 use crate::sim::{Sim, sit_through_transition, step_timer_frame};
 
 // fewest states handed to a thread at once
@@ -35,7 +35,7 @@ pub struct Timings {
     pub stepping: Duration,
     // merging twins, on one thread
     pub merging: Duration,
-    // keeping the best of what is left, on one thread
+    // picking the best of what is left on one thread, and making those states on every thread
     pub keeping: Duration,
 }
 
@@ -102,11 +102,17 @@ fn route_to(links: &[Link], last: Link) -> Vec<Input> {
     inputs
 }
 
-// a state one input on from a living one, before the search has decided whether to keep it
+// a step from a living state, before the search has decided whether to keep where it leads.
+// the state it leads to is not kept with it, as most steps are dropped. the ones that are
+// carried on are stepped again
+#[derive(Clone, Copy)]
 struct Candidate {
-    sim: Sim,
     link: Link,
+    // the place among the states alive of the one this step was made from
+    from: usize,
+    // of the state it leads to
     key: Key,
+    rank: u32,
     // still in the bucket the state before it was in
     stays: bool,
 }
@@ -126,19 +132,35 @@ impl Expanded {
     }
 }
 
-// steps each state by each input worth trying, in order. a step into a bucket in `known` is
-// dropped, unless the state was in that bucket already
-fn expand(
-    chapter: &Chapter,
+// what every thread reads while stepping states. none of it changes during a frame
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    chapter: &'a Chapter,
     all_inputs: bool,
     stop_at: Option<Goal>,
-    known: Option<&KeySet>,
+    // a step into one of these buckets is dropped, unless the state was in it already
+    known: Option<&'a KeySet>,
+    ranking: &'a dyn Ranking,
+}
+
+// steps each state by each input worth trying, in order. `first` is the place among the
+// states alive of the first of these
+fn expand(
+    step: Step,
     lists: &mut InputLists,
+    first: usize,
     states: &[(Sim, Option<usize>)],
 ) -> Expanded {
+    let Step {
+        chapter,
+        all_inputs,
+        stop_at,
+        known,
+        ranking,
+    } = step;
     let mut expanded = Expanded::default();
 
-    for (sim, parent) in states {
+    for (from, (sim, parent)) in (first..).zip(states) {
         let inputs = if all_inputs {
             lists.all()
         } else {
@@ -182,9 +204,10 @@ fn expand(
             }
 
             expanded.candidates.push(Candidate {
-                sim: after,
                 link,
+                from,
                 key,
+                rank: ranking.rank(&after),
                 stays,
             });
         }
@@ -193,17 +216,16 @@ fn expand(
     expanded
 }
 
-// the new states of a frame with their twins merged, before any are dropped for room
+// the steps of a frame that lead somewhere new, one for each bucket, before any are dropped
+// for room
 #[derive(Default)]
 pub(crate) struct Merged {
-    states: Vec<(Sim, Link)>,
-    // the bucket of each state
-    keys: Vec<Key>,
+    candidates: Vec<Candidate>,
 }
 
 impl Merged {
     pub(crate) fn has(&self, key: Key) -> bool {
-        self.keys.contains(&key)
+        self.candidates.iter().any(|candidate| candidate.key == key)
     }
 }
 
@@ -243,7 +265,7 @@ impl Frontier {
     pub(crate) fn advance(&mut self, chapter: &Chapter) {
         let runs = self.expand(chapter, None);
         let merged = self.merge(runs);
-        self.carry(merged);
+        self.carry(chapter, merged);
     }
 
     // takes the steps that reached the goal out of these, and gives one way out for each
@@ -286,19 +308,26 @@ impl Frontier {
         stop_at: Option<Goal>,
         known: Option<&KeySet>,
     ) -> Vec<Expanded> {
-        let all_inputs = self.limits.all_inputs;
+        let step = Step {
+            chapter,
+            all_inputs: self.limits.all_inputs,
+            stop_at,
+            known,
+            ranking: self.ranking.as_ref(),
+        };
         let run = (self.alive.len() / (rayon::current_num_threads() * 4)).max(MIN_RUN);
 
         self.alive
             .par_chunks(run)
-            .map_init(InputLists::new, |lists, states| {
-                expand(chapter, all_inputs, stop_at, known, lists, states)
+            .enumerate()
+            .map_init(InputLists::new, |lists, (index, states)| {
+                expand(step, lists, index * run, states)
             })
             .collect()
     }
 
-    // keeps one state for each bucket never reached before. a bucket reached on an earlier
-    // frame keeps only the state that was already in it
+    // keeps one step for each bucket never reached before. a bucket reached on an earlier
+    // frame keeps only the step of the state that was already in it
     pub(crate) fn merge(&mut self, runs: Vec<Expanded>) -> Merged {
         let mut merged = Merged::default();
         let mut staying = KeySet::default();
@@ -306,20 +335,35 @@ impl Frontier {
         for candidate in runs.into_iter().flat_map(|run| run.candidates) {
             let first_here = self.seen.insert(candidate.key);
             if first_here || (candidate.stays && staying.insert(candidate.key)) {
-                merged.states.push((candidate.sim, candidate.link));
-                merged.keys.push(candidate.key);
+                merged.candidates.push(candidate);
             }
         }
 
         merged
     }
 
-    // makes the best of these the states alive, as many as the beam holds, best first. states
-    // that rank the same go in the order of their buckets' keys, which is no order at all
-    pub(crate) fn carry(&mut self, merged: Merged) {
-        let mut next = merged.states;
+    // makes the states the best of these steps lead to the states alive, as many as the beam
+    // holds, best first. steps that rank the same go in the order of the keys of their
+    // buckets, which is no order at all
+    pub(crate) fn carry(&mut self, chapter: &Chapter, merged: Merged) {
+        let places: Vec<(u32, Key)> = merged
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.rank, candidate.key))
+            .collect();
         let most = self.limits.beam.unwrap_or(usize::MAX);
-        keep_best(&mut next, &merged.keys, most, self.ranking.as_ref());
+
+        // each step kept is made again from the state it started at, on every thread
+        let before = &self.alive;
+        let next: Vec<(Sim, Link)> = best_first(&places, most)
+            .into_par_iter()
+            .map(|index| {
+                let candidate = merged.candidates[index];
+                let mut sim = before[candidate.from].0.clone();
+                step_timer_frame(&mut sim, chapter, candidate.link.input);
+                (sim, candidate.link)
+            })
+            .collect();
 
         // only the states kept get a link
         self.alive.clear();
@@ -368,7 +412,7 @@ pub fn search_exits(
             found.timings.merging += began.elapsed();
 
             let began = Instant::now();
-            frontier.carry(merged);
+            frontier.carry(chapter, merged);
             found.timings.keeping += began.elapsed();
         }
         found.states_per_frame.push(frontier.alive.len());

@@ -112,6 +112,8 @@ pub struct Visit {
     pub room: usize,
     // her state on arriving, free to move
     pub entry: Sim,
+    // how many of the TAS's inputs were played before she arrived
+    pub arrived_after: usize,
     // the TAS's inputs from then until the frame it gets out
     pub inputs: Vec<Input>,
     // where the TAS goes next
@@ -137,6 +139,7 @@ pub fn visits_1a(chapter: &Chapter) -> Vec<Visit> {
         visits.push(Visit {
             room: sim.room,
             entry: sim.clone(),
+            arrived_after: played,
             inputs: rest[..frames].to_vec(),
             goal,
         });

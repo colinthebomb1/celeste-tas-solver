@@ -1,4 +1,5 @@
 pub mod bucket_search;
+pub mod chain;
 pub mod diagnostics;
 pub mod distance;
 #[cfg(test)]

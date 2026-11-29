@@ -11,7 +11,7 @@ use crate::player::Input;
 use crate::search::distance::DistanceMap;
 use crate::search::goal::{Goal, reached};
 use crate::search::inputs::InputLists;
-use crate::search::key::{Key, KeySet, key};
+use crate::search::key::{Key, KeyParts, KeySet, PARTS, key, part_of};
 use crate::search::rank::{Ranking, best_first};
 use crate::sim::{Sim, sit_through_transition, step_timer_frame};
 
@@ -33,7 +33,7 @@ pub struct Limits {
 pub struct Timings {
     // stepping every state alive by every input, on every thread
     pub stepping: Duration,
-    // merging twins, on one thread
+    // merging twins, on every thread
     pub merging: Duration,
     // picking the best of what is left on one thread, and making those states on every thread
     pub keeping: Duration,
@@ -118,17 +118,26 @@ struct Candidate {
 }
 
 // what stepping a run of states leads to
-#[derive(Default)]
 pub(crate) struct Expanded {
-    candidates: Vec<Candidate>,
+    // the steps, in the order they were made, split up by the part their key belongs to
+    parts: Vec<Vec<Candidate>>,
     // each step that reached the goal, and her state after it
     reached_goal: Vec<(Sim, Link)>,
 }
 
 impl Expanded {
+    fn new() -> Expanded {
+        Expanded {
+            parts: vec![Vec::new(); PARTS],
+            reached_goal: Vec::new(),
+        }
+    }
+
     // whether any step led to this bucket
     pub(crate) fn reaches(&self, key: Key) -> bool {
-        self.candidates.iter().any(|candidate| candidate.key == key)
+        self.parts[part_of(key)]
+            .iter()
+            .any(|candidate| candidate.key == key)
     }
 }
 
@@ -139,7 +148,7 @@ struct Step<'a> {
     all_inputs: bool,
     stop_at: Option<Goal>,
     // a step into one of these buckets is dropped, unless the state was in it already
-    known: Option<&'a KeySet>,
+    known: Option<&'a KeyParts>,
     ranking: &'a dyn Ranking,
 }
 
@@ -158,7 +167,9 @@ fn expand(
         known,
         ranking,
     } = step;
-    let mut expanded = Expanded::default();
+    let mut expanded = Expanded::new();
+    // the buckets the state being stepped has led to so far
+    let mut siblings: Vec<Key> = Vec::new();
 
     for (from, (sim, parent)) in (first..).zip(states) {
         let inputs = if all_inputs {
@@ -166,7 +177,7 @@ fn expand(
         } else {
             lists.worth_trying(chapter, sim)
         };
-        let siblings = expanded.candidates.len();
+        siblings.clear();
         let came_from = key(chapter, sim);
 
         for &input in inputs {
@@ -191,19 +202,17 @@ fn expand(
 
             let key = key(chapter, &after);
             let stays = key == came_from;
-            if !stays && known.is_some_and(|known| known.contains(&key)) {
+            if !stays && known.is_some_and(|known| known.contains(key)) {
                 continue;
             }
 
             // only the first input from a state to reach a bucket can be kept
-            if expanded.candidates[siblings..]
-                .iter()
-                .any(|sibling| sibling.key == key)
-            {
+            if siblings.contains(&key) {
                 continue;
             }
+            siblings.push(key);
 
-            expanded.candidates.push(Candidate {
+            expanded.parts[part_of(key)].push(Candidate {
                 link,
                 from,
                 key,
@@ -233,7 +242,7 @@ impl Merged {
 pub(crate) struct Frontier {
     limits: Limits,
     ranking: Box<dyn Ranking>,
-    seen: KeySet,
+    seen: KeyParts,
     // the buckets she has arrived at the goal in
     arrived: KeySet,
     links: Vec<Link>,
@@ -243,10 +252,13 @@ pub(crate) struct Frontier {
 
 impl Frontier {
     pub(crate) fn new(chapter: &Chapter, start: &Sim, goal: Goal, limits: Limits) -> Frontier {
+        let mut seen = KeyParts::new();
+        seen.insert(key(chapter, start));
+
         Frontier {
             limits,
             ranking: Box::new(DistanceMap::new(chapter, start.room, goal)),
-            seen: KeySet::from_iter([key(chapter, start)]),
+            seen,
             arrived: KeySet::default(),
             links: Vec::new(),
             alive: vec![(start.clone(), None)],
@@ -306,7 +318,7 @@ impl Frontier {
         &self,
         chapter: &Chapter,
         stop_at: Option<Goal>,
-        known: Option<&KeySet>,
+        known: Option<&KeyParts>,
     ) -> Vec<Expanded> {
         let step = Step {
             chapter,
@@ -326,20 +338,34 @@ impl Frontier {
             .collect()
     }
 
-    // keeps one step for each bucket never reached before. a bucket reached on an earlier
-    // frame keeps only the step of the state that was already in it
+    // keeps one step for each bucket never reached before, the first made. a bucket reached
+    // on an earlier frame keeps only the step of the state that was already in it.
+    //
+    // twins have the same key, so they are in the same part, and each part is merged on its
+    // own thread. within a part the steps are gone through in the order they were made
     pub(crate) fn merge(&mut self, runs: Vec<Expanded>) -> Merged {
-        let mut merged = Merged::default();
-        let mut staying = KeySet::default();
+        let kept: Vec<Vec<Candidate>> = self
+            .seen
+            .parts_mut()
+            .par_iter_mut()
+            .enumerate()
+            .map(|(part, seen)| {
+                let mut kept = Vec::new();
+                let mut staying = KeySet::default();
 
-        for candidate in runs.into_iter().flat_map(|run| run.candidates) {
-            let first_here = self.seen.insert(candidate.key);
-            if first_here || (candidate.stays && staying.insert(candidate.key)) {
-                merged.candidates.push(candidate);
-            }
+                for candidate in runs.iter().flat_map(|run| &run.parts[part]) {
+                    let first_here = seen.insert(candidate.key);
+                    if first_here || (candidate.stays && staying.insert(candidate.key)) {
+                        kept.push(*candidate);
+                    }
+                }
+                kept
+            })
+            .collect();
+
+        Merged {
+            candidates: kept.concat(),
         }
-
-        merged
     }
 
     // makes the states the best of these steps lead to the states alive, as many as the beam

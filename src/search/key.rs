@@ -119,6 +119,41 @@ impl Hasher for OneNumber {
 
 pub(crate) type KeySet = HashSet<Key, BuildHasherDefault<OneNumber>>;
 
+// how many parts keys are split into, so that each part can be worked on by its own thread
+pub(crate) const PARTS: usize = 64;
+
+// the part a key belongs to, from its top bits
+pub(crate) fn part_of(key: Key) -> usize {
+    (key >> (Key::BITS - PARTS.trailing_zeros())) as usize
+}
+
+// a set of keys kept as one set for each part
+pub(crate) struct KeyParts {
+    parts: Vec<KeySet>,
+}
+
+impl KeyParts {
+    pub(crate) fn new() -> KeyParts {
+        KeyParts {
+            parts: (0..PARTS).map(|_| KeySet::default()).collect(),
+        }
+    }
+
+    pub(crate) fn contains(&self, key: Key) -> bool {
+        self.parts[part_of(key)].contains(&key)
+    }
+
+    // whether the key was not in the set before
+    pub(crate) fn insert(&mut self, key: Key) -> bool {
+        self.parts[part_of(key)].insert(key)
+    }
+
+    // the set for each part, in order, to add to
+    pub(crate) fn parts_mut(&mut self) -> &mut [KeySet] {
+        &mut self.parts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +259,33 @@ mod tests {
             bucket(&chapter, &a_little_used),
             bucket(&chapter, &one_jump_spent)
         );
+    }
+
+    #[test]
+    fn every_key_has_a_part() {
+        assert_eq!(part_of(0), 0);
+        assert_eq!(part_of(Key::MAX), PARTS - 1);
+        // the top bits pick the part, so the parts are equal runs of keys
+        assert_eq!(part_of(Key::MAX / 2), PARTS / 2 - 1);
+        assert_eq!(part_of(Key::MAX / 2 + 1), PARTS / 2);
+    }
+
+    #[test]
+    fn key_parts_hold_keys_like_one_set() {
+        let mut keys = KeyParts::new();
+        let (low, high) = (7, Key::MAX - 7);
+
+        assert!(!keys.contains(low));
+        assert!(keys.insert(low));
+        assert!(!keys.insert(low));
+        assert!(keys.contains(low));
+        assert!(!keys.contains(high));
+
+        // a key is kept in the set of its own part
+        assert!(keys.insert(high));
+        assert!(keys.parts_mut()[0].contains(&low));
+        assert!(keys.parts_mut()[PARTS - 1].contains(&high));
+        assert!(!keys.parts_mut()[0].contains(&high));
     }
 
     #[test]

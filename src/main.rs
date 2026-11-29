@@ -5,7 +5,7 @@ use celeste_tas_solver::level::room::Chapter;
 use celeste_tas_solver::player::Input;
 use celeste_tas_solver::reference::{Visit, chapter_1a, follow_trace, visits_1a};
 use celeste_tas_solver::search::bucket_search::{Limits, Timings, bucket_search};
-use celeste_tas_solver::search::diagnostics::{Fate, follow_route, trace_route};
+use celeste_tas_solver::search::diagnostics::{Fate, follow_route, trace_route, try_cuts};
 use celeste_tas_solver::search::{Goal, Outcome, play};
 use celeste_tas_solver::sim::timer_frames;
 
@@ -20,6 +20,11 @@ usage: celeste-tas-solver losses [--beam STATES] ROOM...
 
 follows the TAS through each room named and, for every frame the search does not keep her on,
 says why: how the state the search had in her place differed from hers, and how she ranked
+
+usage: celeste-tas-solver cuts [--beam STATES] ROOM...
+
+follows the TAS through each room named and counts the frames each of several ways of cutting
+the beam would have dropped her on
 
 usage: celeste-tas-solver desync TRACE
 
@@ -47,7 +52,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let command = args.next();
     match command.as_deref() {
-        Some("scoreboard") | Some("losses") => {}
+        Some("scoreboard") | Some("losses") | Some("cuts") => {}
         Some("desync") => match args.next() {
             Some(trace) => return desync(&trace),
             None => give_up(USAGE),
@@ -75,6 +80,7 @@ fn main() {
 
     match command.as_deref() {
         Some("losses") => losses(&options),
+        Some("cuts") => cuts(&options),
         _ => scoreboard(&options),
     }
 }
@@ -385,5 +391,43 @@ fn losses(options: &Options) {
                 fields.join(", ")
             }
         );
+    }
+}
+
+// follows the TAS through the rooms named and counts what each way of cutting the beam would
+// have done with her
+fn cuts(options: &Options) {
+    let Some(chapter) = chapter_1a() else {
+        give_up("Celeste install could not be found, try setting CELESTE_DIR");
+    };
+    let visits: Vec<Visit> = visits_1a(&chapter)
+        .into_iter()
+        .filter(|visit| options.rooms.contains(&chapter.rooms[visit.room].name))
+        .collect();
+    if visits.is_empty() {
+        give_up("name the rooms to follow the TAS through");
+    }
+
+    for visit in &visits {
+        let tas_frames = timer_frames(&chapter, &visit.entry, &visit.inputs);
+        let limits = limits(options, tas_frames);
+        let (asked, trials) = try_cuts(&chapter, &visit.entry, &visit.inputs, visit.goal, limits);
+        println!(
+            "{}, a beam of {}. of the {asked} frames the TAS's bucket was up for the cut, it would be dropped on:",
+            chapter.rooms[visit.room].name, options.beam
+        );
+
+        for trial in &trials {
+            let frames: Vec<String> = trial
+                .dropped_on
+                .iter()
+                .map(|frame| frame.to_string())
+                .collect();
+            println!("  {:>3}  {}", trial.dropped_on.len(), trial.name);
+            if !frames.is_empty() {
+                println!("       frames {}", frames.join(" "));
+            }
+        }
+        std::io::stdout().flush().expect("could not write the room");
     }
 }

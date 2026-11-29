@@ -286,6 +286,20 @@ impl Frontier {
         self.alive.last().map(|(sim, _)| self.rank(sim))
     }
 
+    // the state each of these steps leads to, with its key, in the order they are held.
+    // each is stepped again from the state it started at, which is a lot of work
+    pub(crate) fn states_of(&self, chapter: &Chapter, merged: &Merged) -> Vec<(Sim, Key)> {
+        merged
+            .candidates
+            .par_iter()
+            .map(|candidate| {
+                let mut sim = self.alive[candidate.from].0.clone();
+                step_timer_frame(&mut sim, chapter, candidate.link.input);
+                (sim, candidate.key)
+            })
+            .collect()
+    }
+
     // one frame of a search that is not going anywhere, only spreading out
     pub(crate) fn advance(&mut self, chapter: &Chapter) {
         let runs = self.expand(chapter, None);

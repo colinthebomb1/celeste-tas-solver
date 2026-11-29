@@ -10,8 +10,9 @@ use crate::entities::jump_thru::load_jump_thrus;
 use crate::entities::spikes::load_spikes;
 use crate::entities::spring::load_springs;
 use crate::entities::zipper::load_zippers;
-use crate::geom::IVec2;
+use crate::geom::{IVec2, Rect};
 use crate::level::room::{Chapter, Room};
+use crate::level::surroundings::add_surroundings;
 
 // adds one kind of entity from a level to its room. positions in the map are relative to the room's origin
 type Loader = fn(&Element, IVec2, &mut Room) -> Result<(), MapError>;
@@ -308,13 +309,34 @@ pub fn load_chapter(map: &Element) -> Result<Chapter, MapError> {
     let levels = map
         .child("levels")
         .ok_or(MapError::MissingField("levels"))?;
-    let rooms = levels
+    let mut rooms: Vec<Room> = levels
         .children
         .iter()
         .map(room_from_level)
         .collect::<Result<_, _>>()?;
+    add_surroundings(&mut rooms, &filler(map));
 
     Ok(Chapter { rooms })
+}
+
+// the solid blocks the map puts between rooms, in tiles
+fn filler(map: &Element) -> Vec<Rect> {
+    let Some(filler) = map.child("Filler") else {
+        return Vec::new();
+    };
+
+    filler
+        .children
+        .iter()
+        .filter_map(|rect| {
+            Some(Rect::new(
+                rect.int("x")?,
+                rect.int("y")?,
+                rect.int("w")?,
+                rect.int("h")?,
+            ))
+        })
+        .collect()
 }
 
 fn room_from_level(level: &Element) -> Result<Room, MapError> {
@@ -695,7 +717,17 @@ mod tests {
             .map(|room| room.name.as_str())
             .collect();
         assert_eq!(names, ["room_a", "room_b"]);
-        assert_eq!(chapter.rooms[1], load_room(&map, "room_b").unwrap());
+
+        // a room loaded on its own is the same room without the tiles around it
+        let alone = load_room(&map, "room_b").unwrap();
+        let in_chapter = &chapter.rooms[1];
+        assert_eq!(in_chapter.bounds, alone.bounds);
+        assert_eq!(in_chapter.initial, alone.initial);
+        for y in 0..alone.height as i32 {
+            for x in 0..alone.width as i32 {
+                assert_eq!(in_chapter.has_tile(x, y), alone.has_tile(x, y));
+            }
+        }
     }
 
     #[test]

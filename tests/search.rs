@@ -314,20 +314,25 @@ fn search_a_room() {
     eprintln!("{name}: she leaves {}", describe(&leaves));
     eprintln!("{name}: the TAS leaves {}", describe(&tas_leaves));
 
-    // chapter 1 opens with 1 frame and then 88 before she can move
-    let file = format!(
-        "# {name} in {timer} frames on the chapter timer, found by the search\nconsole load 1\n   1\n\n#Start\n  88\n\n{ROUTE_LABEL}\n{}  60\n",
-        tas_lines(&whole)
-    );
     let arrived = if after_route.is_some() {
         "_after_route"
     } else {
         ""
     };
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("target/routes/1A_{name}{arrived}.tas"));
-    std::fs::create_dir_all(path.parent().expect("the path has a folder"))
-        .expect("could not make the routes folder");
+    let routes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/routes");
+    let path = routes.join(format!("1A_{name}{arrived}.tas"));
+    // the game writes what it did on every frame here as it plays the route, to check with:
+    // cargo run --release -- desync target/routes/1A_lvl_1_trace.txt
+    let trace = routes.join(format!("1A_{name}{arrived}_trace.txt"));
+    let trace = trace.display().to_string().replace('\\', "/");
+
+    // chapter 1 opens with 1 frame and then 88 before she can move. the last of those is the
+    // first row of the trace, which is the state the simulator starts from
+    let file = format!(
+        "# {name} in {timer} frames on the chapter timer, found by the search\nconsole load 1\n   1\n\n#Start\n  87\nExportGameInfo {trace}\n   1\n\n{ROUTE_LABEL}\n{}  60\nEndExportGameInfo\n",
+        tas_lines(&whole)
+    );
+    std::fs::create_dir_all(&routes).expect("could not make the routes folder");
     std::fs::write(&path, file).expect("could not write the route");
     eprintln!("{name}: written to {}", path.display());
 }

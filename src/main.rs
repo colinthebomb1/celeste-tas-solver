@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use celeste_tas_solver::level::room::Chapter;
 use celeste_tas_solver::player::Input;
-use celeste_tas_solver::reference::{Visit, chapter_1a, visits_1a};
+use celeste_tas_solver::reference::{Visit, chapter_1a, follow_trace, visits_1a};
 use celeste_tas_solver::search::bucket_search::{Fate, Goal, Limits, bucket_search, trace_route};
 use celeste_tas_solver::search::{Outcome, play};
 use celeste_tas_solver::sim::timer_frames;
@@ -13,7 +13,12 @@ const USAGE: &str =
 
 searches each room of 1A the community TAS goes through, entered the way the TAS enters it,
 and sets the route found beside the TAS's. only the first few rooms are searched, unless --all
-asks for every room or the rooms wanted are named";
+asks for every room or the rooms wanted are named
+
+usage: celeste-tas-solver desync TRACE
+
+plays the inputs in a trace the game exported from the start of 1A, and says where the simulator
+first disagrees with the game";
 
 // most states carried from one frame to the next, unless --beam says otherwise
 const BEAM: usize = 50_000;
@@ -34,8 +39,13 @@ struct Options {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("scoreboard") {
-        give_up(USAGE);
+    match args.next().as_deref() {
+        Some("scoreboard") => {}
+        Some("desync") => match args.next() {
+            Some(trace) => return desync(&trace),
+            None => give_up(USAGE),
+        },
+        _ => give_up(USAGE),
     }
 
     let mut options = Options {
@@ -223,4 +233,29 @@ fn scoreboard(options: &Options) {
         sum(|score| score.found_frames.unwrap_or(0)),
         scores.iter().map(|score| score.seconds).sum::<f64>()
     );
+}
+
+fn desync(trace: &str) {
+    let Some(chapter) = chapter_1a() else {
+        give_up("Celeste install could not be found, try setting CELESTE_DIR");
+    };
+    let Ok(text) = std::fs::read_to_string(trace) else {
+        give_up("could not read the trace");
+    };
+
+    match follow_trace(&chapter, &text) {
+        (matched, None) => println!("no desync. all {matched} frames match the game"),
+        (matched, Some(desync)) => {
+            println!(
+                "desync on frame {} of the trace, in {}, after {matched} frames that match",
+                desync.frame, desync.room
+            );
+            println!(
+                "tas line {}, inputs {}, timer {}",
+                desync.line, desync.inputs, desync.timer
+            );
+            println!("simulator: {}", desync.simulator);
+            println!("game:      {}", desync.game);
+        }
+    }
 }

@@ -14,7 +14,9 @@ pub struct Room {
     // size in tiles
     pub width: usize,
     pub height: usize,
-    // tile (x, y) is at index y * width + x
+    // tiles kept of what is around the room, on every side. she collides with those too
+    margin: usize,
+    // tile (x, y) is at index (y + margin) * (width + 2 * margin) + x + margin
     tiles: Vec<bool>,
     pub spikes: Vec<Spikes>,
     // platforms she can jump up through and stand on
@@ -55,6 +57,7 @@ impl Room {
             origin,
             width,
             height,
+            margin: 0,
             tiles,
             spikes: Vec::new(),
             jump_thrus: Vec::new(),
@@ -78,16 +81,29 @@ impl Room {
         self.bounds.bottom()
     }
 
+    // replaces the room's tiles with these, which reach this many tiles past it on every side
+    pub(crate) fn set_tiles_with_margin(&mut self, margin: usize, tiles: Vec<bool>) {
+        assert_eq!(
+            tiles.len(),
+            (self.width + 2 * margin) * (self.height + 2 * margin),
+            "the tiles don't fit the room and its margin"
+        );
+        self.margin = margin;
+        self.tiles = tiles;
+    }
+
+    // tile (0, 0) is the room's top left. tiles in the margin around the room have
+    // coordinates below zero or past its size
     pub fn has_tile(&self, tile_x: i32, tile_y: i32) -> bool {
-        if tile_x as usize >= self.width
-            || tile_x < 0
-            || tile_y as usize >= self.height
-            || tile_y < 0
-        {
+        let margin = self.margin as i32;
+        let across = self.width as i32 + 2 * margin;
+        let down = self.height as i32 + 2 * margin;
+        let (x, y) = (tile_x + margin, tile_y + margin);
+
+        if x < 0 || x >= across || y < 0 || y >= down {
             return false;
         }
-
-        self.tiles[tile_y as usize * self.width + tile_x as usize]
+        self.tiles[(y * across + x) as usize]
     }
 
     // ground tiles only, not blocks

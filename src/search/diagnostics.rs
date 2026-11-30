@@ -3,13 +3,14 @@
 
 use crate::geom::IVec2;
 use crate::level::room::Chapter;
+use crate::player::Input;
 use crate::player::constants::DELTA_TIME;
-use crate::player::{Input, State};
 use crate::search::bucket_search::{Frontier, Limits};
 use crate::search::distance::DistanceMap;
 use crate::search::goal::Goal;
 use crate::search::inputs::InputLists;
-use crate::search::key::{Bucket, Key, bucket, key};
+use crate::search::key::{Bucket, bucket, key};
+use crate::search::rank::{Placed, best_first, by_speed_dashes_and_state};
 use crate::sim::{Sim, step_chapter, step_timer_frame};
 
 // what the search did, on one frame, with the state a known route is in
@@ -235,63 +236,8 @@ pub fn trace_route(
         .collect()
 }
 
-// one state a beam is choosing among
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Placed {
-    // states only compete for a share with others of their group
-    group: u32,
-    // lower is better
-    score: u32,
-    key: Key,
-}
-
-// which of these a beam of `most` keeps. every group gets an equal share of the beam for its
-// best, and what is left of the beam goes to the best of the rest whatever their group.
-// with one group this is the best `most`. the same score goes by the lower key
-fn kept_by_beam(placed: &[Placed], most: usize) -> Vec<bool> {
-    let mut kept = vec![false; placed.len()];
-    if placed.len() <= most {
-        kept.fill(true);
-        return kept;
-    }
-
-    let mut best_first: Vec<usize> = (0..placed.len()).collect();
-    best_first.sort_unstable_by_key(|&index| (placed[index].score, placed[index].key));
-
-    let mut groups: Vec<u32> = placed.iter().map(|state| state.group).collect();
-    groups.sort_unstable();
-    groups.dedup();
-    let share = most / groups.len();
-
-    let mut taken_of = vec![0; groups.len()];
-    let mut room_left = most;
-    for &index in &best_first {
-        let group = groups
-            .binary_search(&placed[index].group)
-            .expect("every group is listed");
-        if taken_of[group] < share {
-            taken_of[group] += 1;
-            kept[index] = true;
-            room_left -= 1;
-        }
-    }
-    for &index in &best_first {
-        if room_left == 0 {
-            break;
-        }
-        if !kept[index] {
-            kept[index] = true;
-            room_left -= 1;
-        }
-    }
-
-    kept
-}
-
 // how many frames ahead the cuts that look ahead place her
 const FRAMES_AHEAD: f32 = 8.0;
-// sideways speeds this far apart, in px/s, are in different speed classes
-const SPEED_CLASS: f32 = 100.0;
 
 fn pixels_to_goal(distances: &DistanceMap, position: IVec2) -> u32 {
     distances.to_goal(position).unwrap_or(u32::MAX)
@@ -322,19 +268,6 @@ fn one_group(_: &Sim) -> u32 {
     0
 }
 
-// states moving at about the same sideways speed, with the same dashes, doing the same thing
-fn by_speed_dashes_and_state(sim: &Sim) -> u32 {
-    let player = &sim.player;
-    let speed_class = (player.speed.x.abs() / SPEED_CLASS) as u32;
-    let state = match player.state {
-        State::Normal => 0,
-        State::Climb => 1,
-        State::DashStart => 2,
-        State::Dash { .. } => 3,
-    };
-    speed_class * 100 + player.dashes as u32 * 10 + state
-}
-
 // a way of choosing which states a beam keeps
 #[derive(Clone, Copy)]
 struct Cut {
@@ -345,12 +278,12 @@ struct Cut {
 
 const CUTS: [Cut; 4] = [
     Cut {
-        name: "nearest the goal (as the search cuts now)",
+        name: "nearest the goal",
         group: one_group,
         score: where_she_is,
     },
     Cut {
-        name: "nearest the goal, with a share for each speed, dashes and state",
+        name: "nearest the goal, with a share for each speed, dashes and state (as the search cuts)",
         group: by_speed_dashes_and_state,
         score: where_she_is,
     },
@@ -426,15 +359,13 @@ pub fn try_cuts(
                     .iter()
                     .map(|(sim, key)| Placed {
                         group: (cut.group)(sim),
-                        score: (cut.score)(&distances, sim),
-                        key: *key,
+                        rank: (cut.score)(&distances, sim),
+                        tie: *key,
                     })
                     .collect();
-                let kept = kept_by_beam(&placed, most);
-                let kept_her = states
-                    .iter()
-                    .zip(kept)
-                    .any(|((_, key), kept)| kept && *key == her);
+                let kept_her = best_first(&placed, most)
+                    .into_iter()
+                    .any(|index| states[index].1 == her);
                 if !kept_her {
                     trial.dropped_on.push(frame);
                 }
@@ -508,76 +439,6 @@ mod tests {
     use crate::search::fixtures::{LIMITS, NONE, RIGHT, playground, row_of_rooms};
     use crate::search::{Outcome, play};
 
-    fn placed(group: u32, score: u32, key: Key) -> Placed {
-        Placed { group, score, key }
-    }
-
-    #[test]
-    fn with_one_group_a_beam_keeps_the_best() {
-        let states = [
-            placed(0, 50, 1),
-            placed(0, 10, 2),
-            placed(0, 40, 3),
-            placed(0, 20, 4),
-        ];
-        assert_eq!(kept_by_beam(&states, 2), [false, true, false, true]);
-    }
-
-    #[test]
-    fn a_beam_with_room_for_them_all_keeps_them_all() {
-        let states = [placed(0, 50, 1), placed(1, 10, 2)];
-        assert_eq!(kept_by_beam(&states, 2), [true, true]);
-        assert_eq!(kept_by_beam(&states, 9), [true, true]);
-    }
-
-    #[test]
-    fn the_same_score_goes_by_the_lower_key() {
-        let states = [placed(0, 10, 9), placed(0, 10, 3), placed(0, 10, 5)];
-        assert_eq!(kept_by_beam(&states, 2), [false, true, true]);
-    }
-
-    #[test]
-    fn every_group_gets_a_share_for_its_best() {
-        // group 1 is behind every state of group 0, and still keeps its best two
-        let states = [
-            placed(0, 10, 1),
-            placed(0, 11, 2),
-            placed(0, 12, 3),
-            placed(0, 13, 4),
-            placed(1, 90, 5),
-            placed(1, 91, 6),
-            placed(1, 92, 7),
-        ];
-        assert_eq!(
-            kept_by_beam(&states, 4),
-            [true, true, false, false, true, true, false]
-        );
-    }
-
-    #[test]
-    fn a_share_a_group_cannot_fill_goes_to_the_best_of_the_rest() {
-        // group 1 has one state for its share of two, so group 0 gets a third
-        let states = [
-            placed(0, 10, 1),
-            placed(0, 11, 2),
-            placed(0, 12, 3),
-            placed(0, 13, 4),
-            placed(1, 90, 5),
-        ];
-        assert_eq!(kept_by_beam(&states, 4), [true, true, true, false, true]);
-    }
-
-    #[test]
-    fn a_beam_never_keeps_more_than_it_holds() {
-        let states: Vec<Placed> = (0..50)
-            .map(|number| placed(number % 7, 100 - number, number as Key))
-            .collect();
-        for most in [1, 3, 7, 20, 49] {
-            let kept = kept_by_beam(&states, most);
-            assert_eq!(kept.iter().filter(|&&kept| kept).count(), most);
-        }
-    }
-
     #[test]
     fn looking_ahead_places_her_where_her_speed_carries_her() {
         let chapter = row_of_rooms();
@@ -609,23 +470,6 @@ mod tests {
             where_she_will_be(&distances, &falling),
             where_she_is(&distances, &falling)
         );
-    }
-
-    #[test]
-    fn states_at_different_speeds_or_dashes_are_in_different_groups() {
-        let chapter = row_of_rooms();
-        let slow = Sim::new(&chapter, 0, at(20, 176));
-        let mut fast = slow.clone();
-        fast.player.speed.x = -250.0;
-        let mut dashless = slow.clone();
-        dashless.player.dashes = 0;
-        let mut a_little_faster = slow.clone();
-        a_little_faster.player.speed.x = 40.0;
-
-        let group = by_speed_dashes_and_state;
-        assert_ne!(group(&slow), group(&fast));
-        assert_ne!(group(&slow), group(&dashless));
-        assert_eq!(group(&slow), group(&a_little_faster));
     }
 
     #[test]

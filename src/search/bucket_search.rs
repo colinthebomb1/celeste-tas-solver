@@ -12,7 +12,7 @@ use crate::search::distance::DistanceMap;
 use crate::search::goal::{Goal, reached};
 use crate::search::inputs::InputLists;
 use crate::search::key::{Key, KeyParts, KeySet, PARTS, key, part_of};
-use crate::search::rank::{Ranking, best_first};
+use crate::search::rank::{Placed, Ranking, best_first};
 use crate::sim::{Sim, sit_through_transition, step_timer_frame};
 
 // fewest states handed to a thread at once
@@ -117,6 +117,8 @@ struct Candidate {
     // of the state it leads to
     key: Key,
     rank: u32,
+    // the kind of state it leads to, which it shares the search's room with
+    group: u32,
     // still in the bucket the state before it was in
     stays: bool,
 }
@@ -221,6 +223,7 @@ fn expand(
                 from,
                 key,
                 rank: ranking.rank(&after),
+                group: ranking.group(&after),
                 stays,
             });
         }
@@ -396,13 +399,18 @@ impl Frontier {
     }
 
     // makes the states the best of these steps lead to the states alive, as many as the beam
-    // holds, best first. steps that rank the same go in the order of the keys of their
-    // buckets, which is no order at all
+    // holds, best first. every group of states keeps a share of the beam for its own best.
+    // steps that rank the same go in the order of the keys of their buckets, which is no
+    // order at all
     pub(crate) fn carry(&mut self, chapter: &Chapter, merged: Merged) {
-        let places: Vec<(u32, Key)> = merged
+        let places: Vec<Placed> = merged
             .candidates
             .iter()
-            .map(|candidate| (candidate.rank, candidate.key))
+            .map(|candidate| Placed {
+                group: candidate.group,
+                rank: candidate.rank,
+                tie: candidate.key,
+            })
             .collect();
         let most = self.limits.beam.unwrap_or(usize::MAX);
 
